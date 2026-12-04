@@ -82,11 +82,33 @@ query_mode () {
   fi
 }
 
+# Newer OpenSSH prints mixed-case keywords. Match only the keyword case-insensitively.
+sshd_dump_has_value () {
+  local keyword=${1,,} expected=$2 output=$3 name value
+  while IFS=$' \t' read -r name value; do
+    if [[ ${name,,} == "$keyword" && $value == "$expected" ]]; then return 0; fi
+  done <<< "$output"
+  return 1
+}
+
+validate_sshd_config () {
+  local output
+  if output=$(LC_ALL=C "$SSHD" -t -f "$1" 2>&1); then
+    if [[ -n $output ]]; then printf '%s\n' "$output" >&2; fi
+    return 0
+  fi
+  printf '%s\n' "$output" >&2
+  if [[ $output == *'Missing privilege separation directory: /run/sshd'* ]]; then
+    echo '缺少 SSH 运行目录。在 Debian 上可用 install -d -o root -g root -m 0755 /run/sshd 后重试；校验通过前不要重启 SSH。' >&2
+  fi
+  return 1
+}
+
 # Return 1 for a known rejected algorithm, 2 for an inconclusive diagnostic.
 accepts_algorithms () {
-  local category=$1 list=$2 output tag=${1,,}
+  local category=$1 list=$2 output
   if output=$(LC_ALL=C "$SSHD" "$SSHD_QUERY_FLAG" -f /dev/null -o "$category=$list" 2>&1); then
-    if grep -Fxq -- "$tag $list" <<< "$output"; then
+    if sshd_dump_has_value "$category" "$list" "$output"; then
       return 0
     fi
     printf '无法确认 %s：sshd 接受参数，但未返回预期的算法列表。\n' "$category" >&2
@@ -105,9 +127,13 @@ read_effective_config () {
   CURRENT_HOST_FILES=()
   if ! output=$(LC_ALL=C "$SSHD" "$SSHD_QUERY_FLAG" -f "$config" 2>&1); then
     printf '无法读取 sshd 配置（%s）。\n%s\n' "$config" "$output" >&2
+    if grep -qiE '(Unsupported option|Bad configuration option:)[[:blank:]]+GSSAPI' <<< "$output"; then
+      echo '当前 sshd 不支持报错中的 GSSAPI 指令。若不使用 Kerberos，请备份并注释报错文件中的对应指令，再用 sshd -t 校验。请保留当前会话，不要在校验通过前重启 SSH。' >&2
+    fi
     return 2
   fi
-  while IFS=' ' read -r name value; do
+  while IFS=$' \t' read -r name value; do
+    name=${name,,}
     if [[ $name == hostkey ]]; then CURRENT_HOST_FILES+=("$value"); fi
     if [[ $name == pubkeyacceptedkeytypes ]]; then name=pubkeyacceptedalgorithms; fi
     for category in "${CATEGORIES[@]}"; do
@@ -493,8 +519,39 @@ simulate_apt_upgrade () {
   done <<< "$APT_PLAN"
 }
 
+check_apt_gssapi_transition () {
+  local trace line config matches status blocked=0
+  local included_re='^debug2: .* line [0-9]+: including (/.+)$'
+  local gssapi_re='^[[:blank:]]*GSSAPI[[:alnum:]]*([[:blank:]=]|$)'
+  local -A files=(["$SSHD_CONFIG"]=1)
+  # Debian's standard server dropped GSSAPI; ~ also covers the backport revision.
+  if ! dpkg --compare-versions "$APT_VERSION" ge '1:10.4p1-5~'; then return 0; fi
+  if ! trace=$(LC_ALL=C "$SSHD" -ddd "$SSHD_QUERY_FLAG" -f "$SSHD_CONFIG" 2>&1); then
+    echo '无法确认当前 SSH 主配置及 Include 文件；未升级。' >&2
+    if ((VERBOSE)); then printf '%s\n' "$trace" >&2; fi
+    return 1
+  fi
+  while IFS= read -r line; do
+    if [[ $line =~ $included_re ]]; then files["${BASH_REMATCH[1]}"]=1; fi
+  done <<< "$trace"
+  for config in "${!files[@]}"; do
+    if matches=$(LC_ALL=C grep -inE -- "$gssapi_re" "$config"); then
+      printf '新版 OpenSSH 不支持以下 GSSAPI 配置：%s\n%s\n' "$config" "$matches" >&2
+      blocked=1
+    else
+      status=$?
+      if ((status != 1)); then printf '无法检查 %s；未升级。\n' "$config" >&2; return 1; fi
+    fi
+  done
+  if ((blocked)); then
+    echo '未升级。如果不用 Kerberos，请备份并注释上述指令（即使值为 no），通过 sshd -t 校验后重试；依赖 Kerberos 请先规划迁移。' >&2
+    return 1
+  fi
+}
+
 offer_apt_upgrade () {
   local previous_version=$APT_VERSION previous_suite=$APT_SUITE reviewed_plan
+  check_apt_gssapi_transition || return 1
   if [[ $APT_BACKPORTS == disabled ]]; then
     confirm_yes "是否启用官方 $APT_SUITE 并模拟升级？" || { echo '已跳过启用源和升级。'; return 1; }
     enable_official_backports && refresh_official_indexes && select_official_version || return 1
@@ -512,10 +569,11 @@ offer_apt_upgrade () {
   reviewed_plan=$APT_PLAN
   echo '升级可能重启 SSH；请保留当前会话，并准备 VPS 控制台。'
   confirm_yes "是否自动升级 OpenSSH 到 $APT_VERSION？" || { echo '已跳过安装。'; return 1; }
-  if ! "$SSHD" -t -f "$SSHD_CONFIG"; then
+  if ! validate_sshd_config "$SSHD_CONFIG"; then
     echo '现有 SSH 配置校验失败，未升级。' >&2
     return 1
   fi
+  check_apt_gssapi_transition || return 1
   if ! simulate_apt_upgrade || [[ $APT_PLAN != "$reviewed_plan" ]]; then
     echo 'APT 安装计划已变化，未安装。' >&2
     return 1
@@ -625,6 +683,13 @@ ask_yes_no () {
   fi
 }
 
+sshd_supports_gssapi_option () {
+  local option=$1 output
+  # Unsupported directives may only warn and return zero; require the effective value.
+  output=$(LC_ALL=C "$SSHD" "$SSHD_QUERY_FLAG" -f /dev/null -o "$option=yes" 2>&1) || return 1
+  sshd_dump_has_value "$option" yes "$output"
+}
+
 collect_hardening_settings () {
   ask_value SSH_PORT 'SSH 监听端口' 22222 || return 1
   if [[ ! $SSH_PORT =~ ^[0-9]{1,5}$ ]] || ((10#$SSH_PORT < 1 || 10#$SSH_PORT > 65535)); then
@@ -641,7 +706,12 @@ collect_hardening_settings () {
   esac
   ask_yes_no USER_PASS '允许普通用户密码登录' no || return 1
   if [[ $ROOT_MODE == 3 ]]; then USER_PASS=yes; fi
-  ask_yes_no GSSAPI '启用 GSSAPI（Kerberos）认证' no || return 1
+  GSSAPI=no
+  if sshd_supports_gssapi_option GSSAPIAuthentication; then
+    ask_yes_no GSSAPI '启用 GSSAPI（Kerberos）认证' no || return 1
+  elif ((VERBOSE)); then
+    echo '当前 sshd 不支持 GSSAPI 认证，已跳过。'
+  fi
   ask_yes_no X11 '启用 X11 转发' no || return 1
   ask_yes_no ALLOW_TCP_FORWARD '启用 SSH 转发（-L/-D/-R）' no || return 1
   GATEWAY_PORTS=no
@@ -680,11 +750,15 @@ ensure_host_key () {
 }
 
 write_config_candidate () {
-  local file=$1 category alive=0 extra_gssapi= hybrid=
+  local file=$1 category alive=0 gssapi_auth= gssapi_kex= hybrid=
   if [[ $KEEPALIVE == yes ]]; then alive=300; fi
-  if LC_ALL=C "$SSHD" "$SSHD_QUERY_FLAG" -f /dev/null -o GSSAPIKeyExchange=no >/dev/null 2>&1; then
-    extra_gssapi='GSSAPIKeyExchange no'
+  if sshd_supports_gssapi_option GSSAPIAuthentication; then
+    gssapi_auth="GSSAPIAuthentication $GSSAPI"
+  elif [[ $GSSAPI == yes ]]; then
+    echo '无法确认当前 sshd 支持所选的 GSSAPI 认证；未写入配置。' >&2
+    return 1
   fi
+  if sshd_supports_gssapi_option GSSAPIKeyExchange; then gssapi_kex='GSSAPIKeyExchange no'; fi
   if [[ -n $CHOSEN_HYBRID_KEY ]]; then hybrid="HostKey $CHOSEN_HYBRID_KEY"; fi
   cat > "$file" <<EOF || return 1
 $INCLUDE_LINE
@@ -713,8 +787,8 @@ Compression $COMPRESS
 
 HostKey $ED_EFFECTIVE_KEY
 $hybrid
-GSSAPIAuthentication $GSSAPI
-$extra_gssapi
+$gssapi_auth
+$gssapi_kex
 
 SyslogFacility AUTH
 LogLevel VERBOSE
@@ -765,7 +839,7 @@ apply_hardening () {
     fingerprint=$(LC_ALL=C ssh-keygen -lf - <<< "$public_key") || return 1
     printf '混合主机密钥指纹（供新连接核对）：%s\n' "$fingerprint"
   fi
-  "$SSHD" -t -f "$TEMP_CONFIG" || return 1
+  validate_sshd_config "$TEMP_CONFIG" || return 1
   backup=$(mktemp "${SSHD_CONFIG}.bak.$(date +%F_%H%M%S).XXXXXX") || return 1
   cp --preserve=all -- "$SSHD_CONFIG" "$backup" || return 1
   printf '已备份原配置：%s\n' "$backup"

@@ -30,6 +30,7 @@ SNTRUP_STANDARD=sntrup761x25519-sha512
 HYBRID_SIG=ssh-mldsa44-ed25519
 HYBRID_KEY_TYPE=mldsa44-ed25519
 BASELINE_OK=0
+VERBOSE=0
 SSHD_QUERY_FLAG=
 declare -A CURRENT BEFORE CANDIDATES SELECTED
 CURRENT_HOST_FILES=()
@@ -58,7 +59,7 @@ read_sshd_version () {
   SSHD_RELEASE=${BASH_REMATCH[1]}
   SSHD_MAJOR=$((10#${BASH_REMATCH[2]}))
   SSHD_MINOR=$((10#${BASH_REMATCH[3]}))
-  printf '当前 sshd 版本：%s（兼容基线：OpenSSH 9.2）\n' "$SSHD_RELEASE"
+  printf 'OpenSSH：%s\n' "${SSHD_RELEASE#OpenSSH_}"
 }
 
 version_at_least () {
@@ -119,6 +120,39 @@ read_effective_config () {
 
 csv_has () { [[ ,$1, == *,"$2",* ]]; }
 
+legacy_algorithm () {
+  case "$1:$2" in
+    KexAlgorithms:*-sha1|\
+    Ciphers:*-cbc|Ciphers:arcfour*|Ciphers:blowfish-*|Ciphers:cast128-*|\
+    MACs:hmac-sha1*|MACs:hmac-md5*|MACs:umac-64*|\
+    HostKeyAlgorithms:ssh-rsa|HostKeyAlgorithms:ssh-rsa-cert-*|HostKeyAlgorithms:ssh-dss*|\
+    PubkeyAcceptedAlgorithms:ssh-rsa|PubkeyAcceptedAlgorithms:ssh-rsa-cert-*|PubkeyAcceptedAlgorithms:ssh-dss*)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+report_policy_changes () {
+  local category alg legacy=0 excluded=0
+  local algorithms=()
+  for category in "${CATEGORIES[@]}"; do
+    IFS=, read -r -a algorithms <<< "${CURRENT[$category]}"
+    for alg in "${algorithms[@]}"; do
+      if csv_has "${SELECTED[$category]}" "$alg"; then continue; fi
+      if legacy_algorithm "$category" "$alg"; then
+        legacy=$((legacy + 1))
+      else
+        excluded=$((excluded + 1))
+      fi
+      if ((VERBOSE)); then printf '%s：移除 %s\n' "${LABEL[$category]}" "$alg"; fi
+    done
+  done
+  printf '安全策略：仅 SSH 2；拟移除旧算法 %d 项、其余非白名单项 %d 项。\n' "$legacy" "$excluded"
+  if [[ ${CURRENT[PubkeyAcceptedAlgorithms]} != "${SELECTED[PubkeyAcceptedAlgorithms]}" ]]; then
+    echo '公钥登录仅保留 Ed25519 和已选混合签名；请确认现有密钥兼容。'
+  fi
+}
+
 host_key_type () {
   local result
   [[ -f $1 && -s $1 ]] || return 1
@@ -132,16 +166,19 @@ report_capabilities () {
   ACTIVE_HYBRID_KEY=
   BASELINE_OK=0
   read_sshd_version && query_mode && read_effective_config "$SSHD_CONFIG" || return 2
-  for category in "${CATEGORIES[@]}"; do
-    printf '%s：当前配置允许 %s\n' "${LABEL[$category]}" "${CURRENT[$category]}"
-  done
+  if ((VERBOSE)); then
+    printf '项目兼容基线：OpenSSH 9.2\n'
+    for category in "${CATEGORIES[@]}"; do
+      printf '%s：当前配置允许 %s\n' "${LABEL[$category]}" "${CURRENT[$category]}"
+    done
+  fi
   if accepts_algorithms KexAlgorithms "$SNTRUP_LEGACY"; then
     BASELINE_OK=1
-    printf '9.2 基线后量子算法：支持 %s\n' "$SNTRUP_LEGACY"
+    if ((VERBOSE)); then printf '9.2 基线后量子算法：支持 %s\n' "$SNTRUP_LEGACY"; fi
   else
     status=$?
     [[ $status == 1 ]] || return 2
-    printf '本机不支持 9.2 基线的 %s。\n' "$SNTRUP_LEGACY"
+    if ((VERBOSE)); then printf '本机不支持 9.2 基线的 %s。\n' "$SNTRUP_LEGACY"; fi
   fi
   if ((BASELINE_OK)); then
     for category in "${CATEGORIES[@]}"; do
@@ -157,24 +194,50 @@ report_capabilities () {
     accepts_algorithms "$category" "$alg" || status=$?
     if [[ $status == 2 ]]; then return 2; fi
     if [[ $status == 1 ]]; then
-      printf '%s：本机未接受 %s（上游 %s.%s 起）。\n' "${LABEL[$category]}" "$alg" "$major" "$minor"
+      if ((VERBOSE)); then printf '%s：本机未接受 %s（上游 %s.%s 起）。\n' "${LABEL[$category]}" "$alg" "$major" "$minor"; fi
       continue
     fi
     CANDIDATES[$category]="${CANDIDATES[$category]:+${CANDIDATES[$category]},}$alg"
-    printf '%s：本机支持 9.2 后新增的 %s（上游 %s.%s 起）。\n' "${LABEL[$category]}" "$alg" "$major" "$minor"
+    if ((VERBOSE)); then printf '%s：本机支持 9.2 后新增的 %s（上游 %s.%s 起）。\n' "${LABEL[$category]}" "$alg" "$major" "$minor"; fi
   done
-  if version_at_least 9 9 && accepts_algorithms KexAlgorithms "$SNTRUP_STANDARD"; then
+  if ((VERBOSE)) && version_at_least 9 9 && accepts_algorithms KexAlgorithms "$SNTRUP_STANDARD"; then
     printf 'SNTRUP 标准名称 %s 可用，属于同一算法的兼容名称。\n' "$SNTRUP_STANDARD"
   fi
   if csv_has "${CURRENT[HostKeyAlgorithms]}" "$HYBRID_SIG"; then
     for key in "${CURRENT_HOST_FILES[@]}"; do
       if host_key_type "$key" "$HYBRID_SIG"; then ACTIVE_HYBRID_KEY=$key; break; fi
     done
-    if [[ -z $ACTIVE_HYBRID_KEY ]]; then
-      echo '配置允许混合主机签名，但未确认有可用的混合主机密钥。'
-    else
-      printf '磁盘配置引用了可用的混合主机密钥：%s\n' "$ACTIVE_HYBRID_KEY"
+    if ((VERBOSE)); then
+      if [[ -z $ACTIVE_HYBRID_KEY ]]; then
+        echo '配置允许混合主机签名，但未确认有可用的混合主机密钥。'
+      else
+        printf '磁盘配置引用了可用的混合主机密钥：%s\n' "$ACTIVE_HYBRID_KEY"
+      fi
     fi
+  fi
+  report_pq_summary
+}
+
+report_pq_summary () {
+  local method= state
+  if csv_has "${CURRENT[KexAlgorithms]}" mlkem768x25519-sha256; then method='ML-KEM'; fi
+  if csv_has "${CURRENT[KexAlgorithms]}" "$SNTRUP_LEGACY" ||
+     csv_has "${CURRENT[KexAlgorithms]}" "$SNTRUP_STANDARD"; then
+    method="${method:+$method / }SNTRUP"
+  fi
+  if [[ -n $method ]]; then
+    state="已启用 $method"
+  elif ((BASELINE_OK)) || [[ -n ${CANDIDATES[KexAlgorithms]:-} ]]; then
+    state='支持，未启用'
+  else
+    state='不支持'
+  fi
+  printf '后量子密钥交换：%s\n' "$state"
+  if [[ -n $ACTIVE_HYBRID_KEY ]] || csv_has "${CURRENT[PubkeyAcceptedAlgorithms]}" "$HYBRID_SIG"; then
+    local host='未启用' user='未启用'
+    if [[ -n $ACTIVE_HYBRID_KEY ]]; then host='已配置'; fi
+    if csv_has "${CURRENT[PubkeyAcceptedAlgorithms]}" "$HYBRID_SIG"; then user='已允许'; fi
+    printf '混合签名：主机 %s，登录 %s\n' "$host" "$user"
   fi
 }
 
@@ -223,10 +286,11 @@ check_apt_upgrade () {
   done <<< "$policy"
   if [[ -z $installed || $installed == '(none)' || -z $candidate || $candidate == '(none)' ]] ||
     ! LC_ALL=C dpkg --compare-versions "$candidate" gt "$installed"; then
-    echo '系统现有 APT 索引未发现可用的更新版 openssh-server。可手动运行 sudo apt update 后重试。'
+    echo 'APT 未发现可用更新。'
+    if ((VERBOSE)); then echo '可先运行 sudo apt update，再重新检查。'; fi
     return 1
   fi
-  printf 'openssh-server 已安装版本：%s；APT 候选版本：%s\n' "$installed" "$candidate"
+  printf 'APT 候选：%s → %s\n' "$installed" "$candidate"
   APT_TARGET="openssh-server=$candidate"
   if ! APT_PLAN=$(LC_ALL=C apt-get -s --only-upgrade --no-remove install "$APT_TARGET" 2>&1) ||
     [[ ! $APT_PLAN =~ (^|$'\n')Inst[[:blank:]]+openssh-server([[:blank:]]|:) ||
@@ -234,7 +298,7 @@ check_apt_upgrade () {
     printf 'APT 模拟未确认可升级，未执行安装：\n%s\n' "$APT_PLAN" >&2
     return 1
   fi
-  echo 'APT 模拟确认当前可以升级；候选版本是否支持后量子，要等升级后实测。'
+  if ((VERBOSE)); then echo 'APT 模拟通过；算法支持以升级后实测为准。'; fi
 }
 
 confirm_yes () {
@@ -247,8 +311,12 @@ confirm_yes () {
 
 offer_apt_upgrade () {
   check_apt_upgrade || return 1
-  printf 'APT 升级计划：\n%s\n' "$APT_PLAN"
-  echo '升级可能重启 SSH，软件包的新默认值也可能影响密钥交换。请保留现有会话，最好备好 VPS 控制台。'
+  if ((VERBOSE)); then
+    printf 'APT 升级计划：\n%s\n' "$APT_PLAN"
+  else
+    printf '%s\n' "$APT_PLAN" | awk '/^Inst / {printf "%s%s", sep, $2; sep=", "} END {if (sep) print ""}' | sed 's/^/涉及软件包：/'
+  fi
+  echo '升级可能重启 SSH，请保留当前会话。'
   confirm_yes '是否升级 OpenSSH 服务端？' || { echo '已跳过 OpenSSH 升级。'; return 1; }
   if ! "$SSHD" -t -f "$SSHD_CONFIG"; then
     echo '现有 SSH 配置校验失败，未升级。' >&2
@@ -284,15 +352,14 @@ prepend_algorithms () {
 }
 
 prepare_algorithms () {
-  local category alg proposed accepted status add_new
-  local new_items=()
+  local category alg proposed accepted status add_new prompt
+  local new_items=() selected_items=()
   SELECTED=()
   CHOSEN_HYBRID_KEY=
   if ! version_at_least 9 2 || (( ! BASELINE_OK )); then
     echo '当前无法使用 OpenSSH 9.2 的项目基线，不写入加固配置。' >&2
     return 2
   fi
-  echo '====== 算法确认（默认不添加） ======'
   for category in "${CATEGORIES[@]}"; do
     status=0
     add_new=0
@@ -308,18 +375,15 @@ prepare_algorithms () {
       fi
     done
     if [[ -n $proposed ]]; then
+      prompt="${LABEL[$category]}：是否优先启用 $proposed？"
       case "$category" in
-        HostKeyAlgorithms) echo '主机身份签名：同意后才会加载或生成混合主机密钥，保留现有 Ed25519。' ;;
-        PubkeyAcceptedAlgorithms) echo '用户登录签名：只调整允许列表，不生成用户私钥，不修改授权公钥。' ;;
+        HostKeyAlgorithms) prompt='是否新增混合主机密钥（保留原密钥）？' ;;
+        PubkeyAcceptedAlgorithms) prompt='是否允许 ML-DSA/Ed25519 混合公钥登录？' ;;
       esac
-      if confirm_yes "${LABEL[$category]}：是否加入 $proposed 并使新增项排在前面？"; then
+      if confirm_yes "$prompt"; then
         accepted=$(prepend_algorithms "$proposed" "$accepted")
         add_new=1
       fi
-    elif [[ -n $accepted ]]; then
-      printf '%s：已启用 %s，保留。\n' "${LABEL[$category]}" "$accepted"
-    else
-      printf '%s：没有符合条件的新增算法，保留项目 9.2 基线。\n' "${LABEL[$category]}"
     fi
     SELECTED[$category]=$(prepend_algorithms "$accepted" "${BASE[$category]}")
     if [[ $category == KexAlgorithms ]] && version_at_least 9 9 &&
@@ -329,12 +393,19 @@ prepare_algorithms () {
         SELECTED[$category]=${SELECTED[$category]/$SNTRUP_LEGACY/$SNTRUP_STANDARD,$SNTRUP_LEGACY}
       fi
     fi
+    IFS=, read -r -a selected_items <<< "${SELECTED[$category]}"
+    for alg in "${selected_items[@]}"; do
+      if legacy_algorithm "$category" "$alg"; then
+        printf '安全策略拒绝旧算法：%s（%s）。\n' "$alg" "${LABEL[$category]}" >&2
+        return 2
+      fi
+    done
     accepts_algorithms "$category" "${SELECTED[$category]}" || status=$?
     if ((status)); then
       printf '%s：选定的算法列表无法通过校验，本次不写入配置。\n' "${LABEL[$category]}" >&2
       return 2
     fi
-    printf '  拟使用：%s\n' "${SELECTED[$category]}"
+    if ((VERBOSE)); then printf '%s：拟使用 %s\n' "${LABEL[$category]}" "${SELECTED[$category]}"; fi
   done
   if csv_has "${SELECTED[HostKeyAlgorithms]}" "$HYBRID_SIG"; then
     CHOSEN_HYBRID_KEY=${BEFORE_HYBRID_KEY:-${ACTIVE_HYBRID_KEY:-$HYBRID_HOST_KEY}}
@@ -515,12 +586,13 @@ run_interactive () {
   local upgrade_status=0
   remember_config
   if upgrade_would_be_relevant; then
-    if ((BASELINE_OK)); then echo '本机已支持 9.2 基线；升级仅用于获取新增算法，是可选的。'; fi
+    if ((VERBOSE && BASELINE_OK)); then echo '已满足 9.2 基线，升级可跳过。'; fi
     offer_apt_upgrade || upgrade_status=$?
     if ((upgrade_status == 2)); then return 2; fi
     if ((upgrade_status == 0)); then find_sshd && report_capabilities || return 2; fi
   fi
   prepare_algorithms || return 2
+  report_policy_changes
   collect_hardening_settings || return 1
   printf '拟应用 SSH 加固配置：端口 %s，root 登录策略 %s。\n' "$SSH_PORT" "$PERMIT_ROOT"
   if ! confirm_yes '是否写入配置并重启 SSH？请保留当前连接'; then
@@ -531,13 +603,19 @@ run_interactive () {
 }
 
 main () {
-  if (($# > 1)) || [[ $# != 0 && $1 != --check-pq ]]; then
-    printf '用法：bash %s [--check-pq]\n' "$0" >&2
-    return 2
-  fi
-  if [[ $# == 0 && $EUID -ne 0 ]]; then echo '必须使用 root 运行。' >&2; return 1; fi
+  local check_only=0 option
+  VERBOSE=0
+  for option in "$@"; do
+    case "$option" in
+      --check-pq) check_only=1 ;;
+      --verbose) VERBOSE=1 ;;
+      -h|--help) printf '用法：bash %s [--check-pq] [--verbose]\n' "$0"; return 0 ;;
+      *) printf '用法：bash %s [--check-pq] [--verbose]\n' "$0" >&2; return 2 ;;
+    esac
+  done
+  if (( ! check_only && EUID != 0 )); then echo '必须使用 root 运行。' >&2; return 1; fi
   find_sshd && report_capabilities || return 2
-  if [[ ${1:-} == --check-pq ]]; then
+  if ((check_only)); then
     if upgrade_would_be_relevant; then check_apt_upgrade || true; fi
     has_configured_pq_kex
     return $?

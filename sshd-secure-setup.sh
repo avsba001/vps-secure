@@ -82,11 +82,33 @@ query_mode () {
   fi
 }
 
+# Newer OpenSSH prints mixed-case keywords. Match only the keyword case-insensitively.
+sshd_dump_has_value () {
+  local keyword=${1,,} expected=$2 output=$3 name value
+  while IFS=$' \t' read -r name value; do
+    if [[ ${name,,} == "$keyword" && $value == "$expected" ]]; then return 0; fi
+  done <<< "$output"
+  return 1
+}
+
+validate_sshd_config () {
+  local output
+  if output=$(LC_ALL=C "$SSHD" -t -f "$1" 2>&1); then
+    if [[ -n $output ]]; then printf '%s\n' "$output" >&2; fi
+    return 0
+  fi
+  printf '%s\n' "$output" >&2
+  if [[ $output == *'Missing privilege separation directory: /run/sshd'* ]]; then
+    echo '缺少 SSH 运行目录。在 Debian 上可用 install -d -o root -g root -m 0755 /run/sshd 后重试；校验通过前不要重启 SSH。' >&2
+  fi
+  return 1
+}
+
 # Return 1 for a known rejected algorithm, 2 for an inconclusive diagnostic.
 accepts_algorithms () {
-  local category=$1 list=$2 output tag=${1,,}
+  local category=$1 list=$2 output
   if output=$(LC_ALL=C "$SSHD" "$SSHD_QUERY_FLAG" -f /dev/null -o "$category=$list" 2>&1); then
-    if grep -Fxq -- "$tag $list" <<< "$output"; then
+    if sshd_dump_has_value "$category" "$list" "$output"; then
       return 0
     fi
     printf '无法确认 %s：sshd 接受参数，但未返回预期的算法列表。\n' "$category" >&2
@@ -110,7 +132,8 @@ read_effective_config () {
     fi
     return 2
   fi
-  while IFS=' ' read -r name value; do
+  while IFS=$' \t' read -r name value; do
+    name=${name,,}
     if [[ $name == hostkey ]]; then CURRENT_HOST_FILES+=("$value"); fi
     if [[ $name == pubkeyacceptedkeytypes ]]; then name=pubkeyacceptedalgorithms; fi
     for category in "${CATEGORIES[@]}"; do
@@ -546,7 +569,7 @@ offer_apt_upgrade () {
   reviewed_plan=$APT_PLAN
   echo '升级可能重启 SSH；请保留当前会话，并准备 VPS 控制台。'
   confirm_yes "是否自动升级 OpenSSH 到 $APT_VERSION？" || { echo '已跳过安装。'; return 1; }
-  if ! "$SSHD" -t -f "$SSHD_CONFIG"; then
+  if ! validate_sshd_config "$SSHD_CONFIG"; then
     echo '现有 SSH 配置校验失败，未升级。' >&2
     return 1
   fi
@@ -664,7 +687,7 @@ sshd_supports_gssapi_option () {
   local option=$1 output
   # Unsupported directives may only warn and return zero; require the effective value.
   output=$(LC_ALL=C "$SSHD" "$SSHD_QUERY_FLAG" -f /dev/null -o "$option=yes" 2>&1) || return 1
-  grep -Fxq -- "${option,,} yes" <<< "$output"
+  sshd_dump_has_value "$option" yes "$output"
 }
 
 collect_hardening_settings () {
@@ -816,7 +839,7 @@ apply_hardening () {
     fingerprint=$(LC_ALL=C ssh-keygen -lf - <<< "$public_key") || return 1
     printf '混合主机密钥指纹（供新连接核对）：%s\n' "$fingerprint"
   fi
-  "$SSHD" -t -f "$TEMP_CONFIG" || return 1
+  validate_sshd_config "$TEMP_CONFIG" || return 1
   backup=$(mktemp "${SSHD_CONFIG}.bak.$(date +%F_%H%M%S).XXXXXX") || return 1
   cp --preserve=all -- "$SSHD_CONFIG" "$backup" || return 1
   printf '已备份原配置：%s\n' "$backup"

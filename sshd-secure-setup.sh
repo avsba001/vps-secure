@@ -427,6 +427,7 @@ check_apt_upgrade () {
     echo '未发现比已装包更新的 Debian 官方版本。'
     return 1
   fi
+  printf '建议通过 Debian 官方 APT 将 OpenSSH 升级到 %s。\n' "$APT_VERSION"
   APT_BACKPORTS=enabled
   if [[ $APT_SUITE == "$DEBIAN_SUITE-backports" ]]; then
     if ! read_backports_state; then
@@ -452,18 +453,35 @@ enable_official_backports () {
   printf '已启用 %s；取消安装也会保留该源。\n' "$APT_SUITE"
 }
 
+build_apt_upgrade_targets () {
+  local rows package version origin
+  APT_TARGETS=("openssh-server=$APT_VERSION" "openssh-client=$APT_VERSION" "openssh-sftp-server=$APT_VERSION")
+  # Newer Debian packages split out openssh-common; older revisions have no such package.
+  if ! rows=$(apt_official apt-cache madison openssh-common); then
+    echo '无法检查配套的 openssh-common；不自动升级。' >&2
+    return 1
+  fi
+  while IFS='|' read -r package version origin; do
+    if [[ ${package//[[:space:]]/} == openssh-common &&
+          ${version//[[:space:]]/} == "$APT_VERSION" && -n $origin ]]; then
+      APT_TARGETS+=("openssh-common=$APT_VERSION")
+      break
+    fi
+  done <<< "$rows"
+}
+
 simulate_apt_upgrade () {
   local holds package line
-  APT_TARGET="openssh-server=$APT_VERSION"
   if ! holds=$(LC_ALL=C apt-mark showhold 2>&1); then
     echo '无法检查软件包锁定状态。' >&2
     return 1
   fi
-  if ! APT_PLAN=$(apt_transaction -s --no-remove install "$APT_TARGET" 2>&1) ||
+  if ! APT_PLAN=$(apt_transaction -s --no-remove install "${APT_TARGETS[@]}" 2>&1) ||
      [[ ! $APT_PLAN =~ (^|$'\n')Inst[[:blank:]]+openssh-server([[:blank:]]|:) ||
         $APT_PLAN =~ (^|$'\n')Remv[[:blank:]] || $APT_PLAN == *'will be DOWNGRADED'* ||
         $APT_PLAN == *'held packages will be changed'* ]]; then
-    printf 'APT 模拟未确认可安全升级：\n%s\n' "$APT_PLAN" >&2
+    echo 'APT 模拟未确认可安全升级；未安装任何软件包。' >&2
+    if ((VERBOSE)); then printf '%s\n' "$APT_PLAN" >&2; else echo '可加 --verbose 查看 APT 详情。' >&2; fi
     return 1
   fi
   while read -r line package _; do
@@ -485,15 +503,15 @@ offer_apt_upgrade () {
       return 1
     fi
   fi
-  simulate_apt_upgrade || return 1
+  build_apt_upgrade_targets && simulate_apt_upgrade || return 1
   if ((VERBOSE)); then
     printf 'APT 升级计划：\n%s\n' "$APT_PLAN"
   else
     printf '%s\n' "$APT_PLAN" | awk '/^Inst / {printf "%s%s", sep, $2; sep=", "} END {if (sep) print ""}' | sed 's/^/涉及软件包：/'
   fi
   reviewed_plan=$APT_PLAN
-  echo '升级可能重启 SSH，请保留当前会话。'
-  confirm_yes "是否安装 OpenSSH $APT_VERSION？" || { echo '已跳过安装。'; return 1; }
+  echo '升级可能重启 SSH；请保留当前会话，并准备 VPS 控制台。'
+  confirm_yes "是否自动升级 OpenSSH 到 $APT_VERSION？" || { echo '已跳过安装。'; return 1; }
   if ! "$SSHD" -t -f "$SSHD_CONFIG"; then
     echo '现有 SSH 配置校验失败，未升级。' >&2
     return 1
@@ -502,8 +520,8 @@ offer_apt_upgrade () {
     echo 'APT 安装计划已变化，未安装。' >&2
     return 1
   fi
-  # Use the same signed official repository view as the simulation; do not accept unrelated package changes.
-  if ! apt_transaction --no-remove install "$APT_TARGET"; then
+  # Use the same targets and signed repository view that were simulated above.
+  if ! apt_transaction --assume-yes --no-remove install "${APT_TARGETS[@]}"; then
     echo 'OpenSSH 升级未完成。请检查软件包和 SSH 服务状态；本次不写入配置。' >&2
     return 2
   fi

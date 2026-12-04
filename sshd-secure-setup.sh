@@ -2,6 +2,10 @@
 set -e
 
 SSHD_CONFIG=/etc/ssh/sshd_config
+DEBIAN_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
+APT_SOURCES_DIR=/etc/apt/sources.list.d
+APT_WORK=
+TEMP_CONFIG=
 ED_HOST_KEY=/etc/ssh/ssh_host_ed25519_key
 HYBRID_HOST_KEY=/etc/ssh/ssh_host_mldsa44_ed25519_key
 INCLUDE_LINE='Include /etc/ssh/sshd_config.d/*.conf'
@@ -249,84 +253,261 @@ has_configured_pq_kex () {
   return 1
 }
 
-upgrade_would_be_relevant () {
-  # Missing new features are optional upgrades if baseline PQ already works.
-  [[ -z ${CANDIDATES[KexAlgorithms]:-} || -z ${CANDIDATES[HostKeyAlgorithms]:-} ||
-     -z ${CANDIDATES[PubkeyAcceptedAlgorithms]:-} ]]
+cleanup_work_files () {
+  if [[ -n ${TEMP_CONFIG:-} ]]; then rm -f -- "$TEMP_CONFIG"; fi
+  if [[ -n ${APT_WORK:-} ]]; then rm -rf -- "$APT_WORK"; fi
 }
 
 apt_sshd_managed () {
   local owners binary system_binary
+  local ID= VERSION_CODENAME=
+  [[ -r /etc/os-release ]] || return 1
+  . /etc/os-release
+  [[ $ID == debian && $VERSION_CODENAME =~ ^[a-z][a-z0-9]+$ ]] || return 1
   command -v apt-cache >/dev/null && command -v apt-get >/dev/null && command -v dpkg >/dev/null || return 1
   binary=$(readlink -f -- "$SSHD") || return 1
   system_binary=$(readlink -f -- /usr/sbin/sshd) || return 1
   [[ $binary == "$system_binary" ]] || return 1
   owners=$(LC_ALL=C dpkg -S /usr/sbin/sshd 2>/dev/null) || return 1
-  [[ $owners == 'openssh-server: /usr/sbin/sshd' || $owners == openssh-server:*': /usr/sbin/sshd' ]]
+  [[ $owners == 'openssh-server: /usr/sbin/sshd' || $owners == openssh-server:*': /usr/sbin/sshd' ]] || return 1
+  DEBIAN_SUITE=$VERSION_CODENAME
+}
+
+report_upstream () {
+  local page line heading
+  local version_re='([0-9]+\.[0-9]+p[0-9]+)[[:space:]]*\([0-9]{4}-[0-9]{2}-[0-9]{2}\)'
+  UPSTREAM_RELEASE=
+  if command -v curl >/dev/null &&
+     page=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 14 \
+       --max-filesize 4000000 https://www.openssh.com/releasenotes.html 2>/dev/null); then
+    while IFS= read -r line; do
+      [[ $line == *'<h3'* && $line == *OpenSSH* ]] || continue
+      heading=$(sed 's/<[^>]*>//g' <<< "$line")
+      if [[ $heading =~ $version_re ]]; then UPSTREAM_RELEASE=${BASH_REMATCH[1]}; break; fi
+    done <<< "$page"
+  fi
+  printf '上游最新稳定版：%s\n' "${UPSTREAM_RELEASE:-未能确认}"
+}
+
+write_backports_source () {
+  printf 'Types: deb\nURIs: https://deb.debian.org/debian\nSuites: %s-backports\nComponents: main\nSigned-By: %s\n' \
+    "$DEBIAN_SUITE" "$DEBIAN_KEYRING"
+}
+
+make_apt_workspace () {
+  local arch
+  arch=$(dpkg --print-architecture) || return 1
+  [[ $arch =~ ^[a-z0-9][a-z0-9-]*$ && -r $DEBIAN_KEYRING ]] || return 1
+  APT_WORK=$(mktemp -d /tmp/vps-secure-apt.XXXXXXXX) || return 1
+  # _apt must be able to traverse this directory; it contains public repository metadata only.
+  chmod 0755 "$APT_WORK" && mkdir "$APT_WORK/lists" || return 1
+  cat > "$APT_WORK/official.sources" <<EOF || return 1
+Types: deb
+URIs: https://deb.debian.org/debian
+Suites: $DEBIAN_SUITE $DEBIAN_SUITE-updates
+Components: main
+Architectures: $arch
+Signed-By: $DEBIAN_KEYRING
+
+Types: deb
+URIs: https://deb.debian.org/debian-security
+Suites: $DEBIAN_SUITE-security
+Components: main
+Architectures: $arch
+Signed-By: $DEBIAN_KEYRING
+
+EOF
+  write_backports_source >> "$APT_WORK/official.sources" || return 1
+  printf 'Architectures: %s\n' "$arch" >> "$APT_WORK/official.sources" || return 1
+  # Isolate apt.conf.d hooks and list/cache writes, while retaining installed dpkg status and APT preferences.
+  cat > "$APT_WORK/apt.conf" <<EOF
+Dir::Etc::Parts "-";
+Dir::Etc::main "-";
+Dir::Etc::sourcelist "$APT_WORK/official.sources";
+Dir::Etc::sourceparts "-";
+Dir::State::lists "$APT_WORK/lists";
+Dir::Cache::pkgcache "";
+Dir::Cache::srcpkgcache "";
+Acquire::Languages "none";
+Acquire::Retries "0";
+Acquire::http::Timeout "12";
+Acquire::https::Timeout "12";
+APT::Update::Error-Mode "any";
+EOF
+}
+
+apt_official () { LC_ALL=C APT_CONFIG="$APT_WORK/apt.conf" "$@"; }
+
+# Keep the machine's install hooks and policy, but restrict package sources to the audited view.
+apt_transaction () {
+  LC_ALL=C apt-get \
+    -o "Dir::Etc::sourcelist=$APT_WORK/official.sources" -o Dir::Etc::sourceparts=- \
+    -o "Dir::State::lists=$APT_WORK/lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= \
+    -o APT::Get::AllowUnauthenticated=false -o APT::Get::allow-downgrades=false \
+    -o APT::Get::allow-change-held-packages=false "$@"
+}
+
+refresh_official_indexes () {
+  local details
+  if ! details=$(apt_official apt-get update 2>&1); then
+    echo '未能确认 Debian 官方最新包：索引下载或验签失败。' >&2
+    if ((VERBOSE)); then printf '%s\n' "$details" >&2; fi
+    return 1
+  fi
+}
+
+select_official_version () {
+  local rows package version origin repo suite repo_re
+  repo_re='^https://deb\.debian\.org/(debian|debian-security)[[:space:]]+([a-z0-9-]+)/main[[:space:]]'
+  APT_VERSION=
+  APT_SUITE=
+  rows=$(apt_official apt-cache madison openssh-server) || return 1
+  while IFS='|' read -r package version origin; do
+    [[ ${package//[[:space:]]/} == openssh-server ]] || continue
+    origin=${origin#"${origin%%[![:space:]]*}"}
+    [[ $origin =~ $repo_re ]] || continue
+    repo=${BASH_REMATCH[1]}
+    suite=${BASH_REMATCH[2]}
+    case "$repo:$suite" in
+      "debian:$DEBIAN_SUITE"|"debian:$DEBIAN_SUITE-updates"|"debian-security:$DEBIAN_SUITE-security"|"debian:$DEBIAN_SUITE-backports") ;;
+      *) continue ;;
+    esac
+    version=${version//[[:space:]]/}
+    [[ $version =~ ^[0-9][0-9A-Za-z.+:~_-]*$ ]] || continue
+    if [[ -z $APT_VERSION ]] || dpkg --compare-versions "$version" gt "$APT_VERSION" ||
+       [[ $version == "$APT_VERSION" && $APT_SUITE == "$DEBIAN_SUITE-backports" && $suite != "$APT_SUITE" ]]; then
+      APT_VERSION=$version
+      APT_SUITE=$suite
+    fi
+  done <<< "$rows"
+  [[ -n $APT_VERSION && -n $APT_SUITE ]]
+}
+
+read_backports_state () {
+  local targets target
+  # Ask APT's parser, including deb822 Enabled: no and architecture filtering, even if local lists are missing.
+  if ! targets=$(LC_ALL=C apt-get indextargets --no-release-info --format '$(URI)' 'Created-By: Packages' 2>/dev/null); then
+    APT_BACKPORTS=unknown
+    return 1
+  fi
+  APT_BACKPORTS=disabled
+  local arch
+  arch=$(dpkg --print-architecture) || { APT_BACKPORTS=unknown; return 1; }
+  while IFS= read -r target; do
+    if [[ $target == */dists/"$DEBIAN_SUITE-backports"/main/binary-"$arch"/Packages ]]; then
+      APT_BACKPORTS=enabled
+      break
+    fi
+  done <<< "$targets"
 }
 
 check_apt_upgrade () {
-  local policy line installed= candidate=
-  APT_PLAN=
-  APT_TARGET=
+  local installed upstream_package package_re='([0-9]+\.[0-9]+p[0-9]+)'
   if ! apt_sshd_managed; then
-    echo '未确认当前 sshd 由 APT 的 openssh-server 包管理，跳过自动升级；请使用系统支持的升级方式。'
+    echo '未识别为 Debian 的 APT 管理版 sshd；不提供自动升级。'
     return 1
   fi
-  if ! policy=$(LC_ALL=C apt-cache policy openssh-server 2>&1); then
-    printf '无法查询 openssh-server 升级候选：\n%s\n' "$policy" >&2
+  if ! installed=$(dpkg-query -W -f='${Version}' openssh-server 2>/dev/null) || [[ -z $installed ]]; then
+    echo '无法读取已安装的 openssh-server 包版本。' >&2
     return 1
   fi
-  while IFS= read -r line; do
-    if [[ $line =~ ^[[:space:]]*Installed:[[:space:]]+([^[:space:]]+) ]]; then
-      installed=${BASH_REMATCH[1]}
-    elif [[ $line =~ ^[[:space:]]*Candidate:[[:space:]]+([^[:space:]]+) ]]; then
-      candidate=${BASH_REMATCH[1]}
+  if ((VERBOSE)); then printf '正在验签并读取 Debian %s 官方索引…\n' "$DEBIAN_SUITE"; fi
+  if ! make_apt_workspace || ! refresh_official_indexes || ! select_official_version; then
+    echo '本次不提供自动升级；不能据此判断已是最新。' >&2
+    return 1
+  fi
+  printf 'Debian 官方包：%s → %s（%s）\n' "$installed" "$APT_VERSION" "$APT_SUITE"
+  if [[ -n $UPSTREAM_RELEASE && $APT_VERSION =~ $package_re ]]; then
+    upstream_package=${BASH_REMATCH[1]}
+    if dpkg --compare-versions "$UPSTREAM_RELEASE" gt "$upstream_package"; then
+      echo 'Debian 官方包尚未跟到上游版本；可能已回补部分安全修复。'
     fi
-  done <<< "$policy"
-  if [[ -z $installed || $installed == '(none)' || -z $candidate || $candidate == '(none)' ]] ||
-    ! LC_ALL=C dpkg --compare-versions "$candidate" gt "$installed"; then
-    echo 'APT 未发现可用更新。'
-    if ((VERBOSE)); then echo '可先运行 sudo apt update，再重新检查。'; fi
+  fi
+  if ! dpkg --compare-versions "$APT_VERSION" gt "$installed"; then
+    echo '未发现比已装包更新的 Debian 官方版本。'
     return 1
   fi
-  printf 'APT 候选：%s → %s\n' "$installed" "$candidate"
-  APT_TARGET="openssh-server=$candidate"
-  if ! APT_PLAN=$(LC_ALL=C apt-get -s --only-upgrade --no-remove install "$APT_TARGET" 2>&1) ||
-    [[ ! $APT_PLAN =~ (^|$'\n')Inst[[:blank:]]+openssh-server([[:blank:]]|:) ||
-       $APT_PLAN =~ (^|$'\n')Remv[[:blank:]] ]]; then
-    printf 'APT 模拟未确认可升级，未执行安装：\n%s\n' "$APT_PLAN" >&2
-    return 1
+  APT_BACKPORTS=enabled
+  if [[ $APT_SUITE == "$DEBIAN_SUITE-backports" ]]; then
+    if ! read_backports_state; then
+      echo '有官方新版，但无法核对本机 Backports 配置；不自动启用。' >&2
+      return 1
+    fi
+    if [[ $APT_BACKPORTS == disabled ]]; then echo "本机未启用 $APT_SUITE。"; fi
   fi
-  if ((VERBOSE)); then echo 'APT 模拟通过；算法支持以升级后实测为准。'; fi
 }
 
 confirm_yes () {
   local reply
-  if ! read -r -p "$1 [y/N]: " reply; then
-    return 1
-  fi
+  if ! read -r -p "$1 [y/N]: " reply; then return 1; fi
   [[ $reply == [yY] || $reply == [yY][eE][sS] ]]
 }
 
+enable_official_backports () {
+  local path="$APT_SOURCES_DIR/vps-secure-$DEBIAN_SUITE-backports.sources"
+  if ! (umask 022; set -o noclobber; write_backports_source > "$path"); then
+    printf '无法添加官方源或文件已存在：%s；未覆盖。\n' "$path" >&2
+    return 1
+  fi
+  printf '已启用 %s；取消安装也会保留该源。\n' "$APT_SUITE"
+}
+
+simulate_apt_upgrade () {
+  local holds package line
+  APT_TARGET="openssh-server=$APT_VERSION"
+  if ! holds=$(LC_ALL=C apt-mark showhold 2>&1); then
+    echo '无法检查软件包锁定状态。' >&2
+    return 1
+  fi
+  if ! APT_PLAN=$(apt_transaction -s --no-remove install "$APT_TARGET" 2>&1) ||
+     [[ ! $APT_PLAN =~ (^|$'\n')Inst[[:blank:]]+openssh-server([[:blank:]]|:) ||
+        $APT_PLAN =~ (^|$'\n')Remv[[:blank:]] || $APT_PLAN == *'will be DOWNGRADED'* ||
+        $APT_PLAN == *'held packages will be changed'* ]]; then
+    printf 'APT 模拟未确认可安全升级：\n%s\n' "$APT_PLAN" >&2
+    return 1
+  fi
+  while read -r line package _; do
+    [[ $line == Inst ]] || continue
+    if grep -Fxq -- "$package" <<< "$holds" || grep -Fxq -- "${package%%:*}" <<< "$holds"; then
+      printf 'APT 计划会修改已锁定的软件包 %s；不继续。\n' "$package" >&2
+      return 1
+    fi
+  done <<< "$APT_PLAN"
+}
+
 offer_apt_upgrade () {
-  check_apt_upgrade || return 1
+  local previous_version=$APT_VERSION previous_suite=$APT_SUITE reviewed_plan
+  if [[ $APT_BACKPORTS == disabled ]]; then
+    confirm_yes "是否启用官方 $APT_SUITE 并模拟升级？" || { echo '已跳过启用源和升级。'; return 1; }
+    enable_official_backports && refresh_official_indexes && select_official_version || return 1
+    if [[ $APT_VERSION != "$previous_version" || $APT_SUITE != "$previous_suite" ]]; then
+      echo '官方候选在刷新后发生变化，请重新运行脚本确认。' >&2
+      return 1
+    fi
+  fi
+  simulate_apt_upgrade || return 1
   if ((VERBOSE)); then
     printf 'APT 升级计划：\n%s\n' "$APT_PLAN"
   else
     printf '%s\n' "$APT_PLAN" | awk '/^Inst / {printf "%s%s", sep, $2; sep=", "} END {if (sep) print ""}' | sed 's/^/涉及软件包：/'
   fi
+  reviewed_plan=$APT_PLAN
   echo '升级可能重启 SSH，请保留当前会话。'
-  confirm_yes '是否升级 OpenSSH 服务端？' || { echo '已跳过 OpenSSH 升级。'; return 1; }
+  confirm_yes "是否安装 OpenSSH $APT_VERSION？" || { echo '已跳过安装。'; return 1; }
   if ! "$SSHD" -t -f "$SSHD_CONFIG"; then
     echo '现有 SSH 配置校验失败，未升级。' >&2
     return 1
   fi
-  if ! apt-get --only-upgrade --no-remove install "$APT_TARGET"; then
-    echo 'OpenSSH 升级未完成。请先检查软件包与 SSH 服务状态，本次不写入配置。' >&2
+  if ! simulate_apt_upgrade || [[ $APT_PLAN != "$reviewed_plan" ]]; then
+    echo 'APT 安装计划已变化，未安装。' >&2
+    return 1
+  fi
+  # Use the same signed official repository view as the simulation; do not accept unrelated package changes.
+  if ! apt_transaction --no-remove install "$APT_TARGET"; then
+    echo 'OpenSSH 升级未完成。请检查软件包和 SSH 服务状态；本次不写入配置。' >&2
     return 2
   fi
-  echo 'OpenSSH 升级命令已完成，重新检测实际安装的 sshd。'
+  echo '升级完成，正在重新检测 SSH。'
 }
 
 remember_config () {
@@ -556,7 +737,7 @@ apply_hardening () {
     return 1
   fi
   TEMP_CONFIG=$(mktemp "${SSHD_CONFIG}.vps-secure.XXXXXX") || return 1
-  trap 'if [[ -n ${TEMP_CONFIG:-} ]]; then rm -f -- "$TEMP_CONFIG"; fi' EXIT
+  trap cleanup_work_files EXIT
   cp --preserve=all -- "$SSHD_CONFIG" "$TEMP_CONFIG" || return 1
   write_config_candidate "$TEMP_CONFIG" && verify_candidate "$TEMP_CONFIG" || return 1
   ensure_host_key "$ED_EFFECTIVE_KEY" ed25519 ssh-ed25519 || return 1
@@ -579,14 +760,49 @@ apply_hardening () {
     fi
     return 1
   fi
-  echo 'SSH 配置已应用。请保留当前会话，用新终端确认端口、算法和登录均正常。'
+  echo 'SSH 配置已应用。请保留当前会话，从新终端测试登录。'
+  report_listening_ports "$SSH_PORT"
+}
+
+report_listening_ports () {
+  local expected=$1 sockets= declared= ssh_port= port
+  local ports=() found_expected=0
+  if command -v ss >/dev/null; then sockets=$(LC_ALL=C ss -H -ltnp 2>/dev/null) || sockets=; fi
+  if [[ -n $sockets ]] && systemctl is-active --quiet ssh.socket 2>/dev/null; then
+    declared=$(systemctl show ssh.socket -p Listen --value 2>/dev/null) || declared=
+  fi
+  mapfile -t ports < <(
+    awk -v declared="$declared" '
+      $4 ~ /:[0-9]+$/ {
+        port=$4; sub(/^.*:/, "", port);
+        if ($0 ~ /"sshd(-listener)?"/ || ($0 ~ /"systemd"/ && declared ~ (":" port " \\(Stream\\)"))) print port;
+      }' <<< "$sockets" | sort -nu
+  )
+  if ((${#ports[@]} == 0)); then
+    printf '未能确认实际 SSH 监听端口（配置值：%s）。不要关闭当前会话。\n' "$expected" >&2
+    return 0
+  fi
+  printf 'SSH 实际监听端口：%s\n' "${ports[*]}"
+  for port in "${ports[@]}"; do
+    if [[ $port == "$expected" ]]; then found_expected=1; fi
+  done
+  if ((found_expected)); then
+    ssh_port=$expected
+  elif ((${#ports[@]} == 1)); then
+    ssh_port=${ports[0]}
+    printf '注意：实际端口与配置值 %s 不同。\n' "$expected" >&2
+  else
+    printf '实际端口与配置值 %s 不同，请确认要测试的监听端口。\n' "$expected" >&2
+  fi
+  if [[ -n $ssh_port ]]; then
+    printf '新终端测试：ssh -p %s 用户名@服务器地址\n' "$ssh_port"
+  fi
 }
 
 run_interactive () {
-  local upgrade_status=0
+  local apt_update_available=$1 upgrade_status=0
   remember_config
-  if upgrade_would_be_relevant; then
-    if ((VERBOSE && BASELINE_OK)); then echo '已满足 9.2 基线，升级可跳过。'; fi
+  if ((apt_update_available)); then
     offer_apt_upgrade || upgrade_status=$?
     if ((upgrade_status == 2)); then return 2; fi
     if ((upgrade_status == 0)); then find_sshd && report_capabilities || return 2; fi
@@ -603,7 +819,7 @@ run_interactive () {
 }
 
 main () {
-  local check_only=0 option
+  local check_only=0 option ssh_status=0 apt_update_available=0
   VERBOSE=0
   for option in "$@"; do
     case "$option" in
@@ -614,13 +830,17 @@ main () {
     esac
   done
   if (( ! check_only && EUID != 0 )); then echo '必须使用 root 运行。' >&2; return 1; fi
-  find_sshd && report_capabilities || return 2
+  trap cleanup_work_files EXIT
+  find_sshd || return 2
+  report_capabilities || ssh_status=$?
+  report_upstream
+  if check_apt_upgrade; then apt_update_available=1; fi
+  if ((ssh_status)); then return 2; fi
   if ((check_only)); then
-    if upgrade_would_be_relevant; then check_apt_upgrade || true; fi
     has_configured_pq_kex
     return $?
   fi
-  run_interactive
+  run_interactive "$apt_update_available"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

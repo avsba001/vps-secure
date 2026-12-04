@@ -6,7 +6,7 @@ VPS 安全与网络优化一键工具。`vps-secure.sh` 是主入口脚本，提
 
 | 选项 | 调用脚本 | 作用 |
 | --- | --- | --- |
-| 1 | `sshd-secure-setup.sh` | 以 OpenSSH 9.2 为兼容基线，检测五类算法、分项确认新增算法，按需检查 OpenSSH 包升级，并配置端口和登录策略。 |
+| 1 | `sshd-secure-setup.sh` | 检查 OpenSSH 上游与 Debian 官方更新，按 OpenSSH 9.2 基线配置 SSH，分项确认新增算法。 |
 | 2 | `cake.sh` | 配置 CAKE 队列管理，并创建 systemd 服务实现开机自动应用。 |
 | 3 | `fail2ban.sh` | 安装并配置 Fail2Ban 与 ipset，对 SSH 爆破进行更强拦截和持久化封禁；可选择启用 Cloudflare ASN ipset 白名单保护，避免误封 Cloudflare IP。 |
 | 4 | `xanmod.sh` | 复用 `avsba001/kernel-build` 的统一安装器，按 CPU 配置选择并安装 XanMod Cloud 精简内核。 |
@@ -54,7 +54,7 @@ bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/avsba001/
 sudo bash sshd-secure-setup.sh --check-pq
 ```
 
-默认只显示版本、后量子状态及必要提示。加 `--verbose` 可查看五类算法明细和升级诊断。只读模式不会安装软件、改配置、生成密钥或重启服务。退出码：`0` 磁盘配置允许已知混合后量子密钥交换；`1` 未启用；`2` 检测失败。
+默认显示版本、后量子状态及必要提示，加 `--verbose` 查看五类算法和 APT 明细。只读模式会联网查询上游发行说明，并在临时目录刷新和验签 Debian 官方索引；不改系统 APT 源或索引、不装包、不重启。退出码仍只对应后量子密钥交换：`0` 配置允许已知混合算法；`1` 未启用；`2` SSH 诊断失败。
 
 交互配置使用 `sudo bash sshd-secure-setup.sh`。主脚本菜单 1 从远程仓库下载脚本，仓库发布新版前请直接执行本地新版文件。
 
@@ -68,10 +68,11 @@ sudo bash sshd-secure-setup.sh --check-pq
 
 - 加固只使用 SSH 2 和上表白名单，排除 SHA-1 密钥交换、CBC/3DES、旧 MAC、`ssh-rsa`（RSA/SHA-1）和 DSA。AES-CTR、ECDSA 和 RSA-SHA2 等也不在项目白名单，但不等于它们不安全。登录依赖这些算法时，先准备兼容的 Ed25519 登录方式。
 - 新算法分别确认，默认不加；选中后置前，保留基线。混合主机密钥保留原 Ed25519 主机密钥，并显示新指纹。`--verbose` 可显示拟应用列表和逐项移除明细。
-- 缺少新增能力时，可通过现有 APT 源升级，默认不升级。升级可能重启 SSH；请保留会话并准备 VPS 控制台。低于 9.2 或不支持基线时不写入配置。
+- **每次都检查更新，与算法支持无关。** 上游版本用于参考；Debian 包从当前发行版的稳定源、更新源、安全源和 Backports 中比较完整包版本，不只看默认 `Candidate`。上游领先不代表 Debian 尚未回补安全修复。索引刷新或验签失败时，不显示已是最新。
+- 官方新版若在未启用的 Backports，先确认是否添加源。随后刷新官方索引并模拟；确认安装前不会装包。不混用 `testing` / `sid`，不源码覆盖系统 SSH，不批准删除、降级或更改锁定的软件包。添加源后如果取消安装，源仍保留。升级可能重启 SSH；请保留会话并准备 VPS 控制台。低于 9.2 或不支持基线时不写入加固配置。
 - 写入前校验。前置 `Include` 导致名单不符时停止，不覆盖自定义文件；重启失败尝试恢复配置，不回退软件包。
 
-磁盘配置不等于正在运行的服务。要确认实际协商结果，请保留原 SSH 会话，从客户端打开一个新终端，用实际端口、用户名和服务器地址运行：
+磁盘配置不等于正在运行的服务。脚本应用后会核对实际监听端口并给出测试命令。保留原 SSH 会话，从客户端新开终端，用实际端口、用户名和服务器地址运行：
 
 ```bash
 ssh -v -o ControlMaster=no -o ControlPath=none -p 22222 用户名@服务器地址

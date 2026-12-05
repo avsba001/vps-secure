@@ -4,10 +4,10 @@ set -e
 ### ===== 基本信息 =====
 SCRIPT_NAME="vps-secure.sh"
 REPO_RAW="https://raw.githubusercontent.com/avsba001/vps-secure/main"
-LOCAL_VERSION="1.0.34"
+LOCAL_VERSION="1.0.35"
 
 ### ===== 防止无限自更新 =====
-if [ "$VPS_SECURE_UPDATED" != "1" ]; then
+if [ "${VPS_SECURE_LOCAL_BUNDLE:-0}" != 1 ] && [ "$VPS_SECURE_UPDATED" != "1" ]; then
   export VPS_SECURE_UPDATED=1
 
   REMOTE_VERSION="$(wget -qO- "$REPO_RAW/VERSION" || true)"
@@ -317,53 +317,21 @@ rollback_menu() {
   esac
 }
 
-migration_menu_interactive() { [ -t 0 ]; }
-
-offer_nft_migration() {
-  local entry="$1" port mode provinces choice marker
-  local args=()
-  echo '旧版规则仍由 iptables 管理。'
-  if ! migration_menu_interactive; then
-    echo '非交互模式不能迁移；未修改规则。' >&2
-    return 1
+fetch_firewall_part() {
+  if [ "${VPS_SECURE_LOCAL_BUNDLE:-0}" = 1 ]; then
+    cp -- "$(dirname -- "${BASH_SOURCE[0]}")/$1" "$2/$1"
+  else
+    wget -q -O "$2/$1" "$REPO_RAW/$1"
   fi
-  read -rp '1) 预览迁移到原生 nftables  0) 返回 [默认: 0]: ' choice || return 1
-  [ "$choice" = 1 ] || return 0
-  read -rp 'SSH 实际监听端口（必填）: ' port || return 1
-  if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
-    echo 'SSH 端口无效；没有修改规则。' >&2
-    return 1
-  fi
-  read -rp '中国 SSH 白名单 [none/all/province，默认 none]: ' mode || return 1
-  mode=${mode:-none}
-  args=(--ssh-port "$port" --cn-mode "$mode")
-  case "$mode" in
-    none) echo 'none 只允许 Cloudflare 白名单来源新建 SSH。' ;;
-    all) ;;
-    province)
-      read -rp '请输入省份名称、拼音或六位代码（空格分隔）: ' provinces || return 1
-      [ -n "$provinces" ] || return 1
-      args+=(--provinces "$provinces") ;;
-    *) echo '白名单模式无效；没有修改规则。' >&2; return 1 ;;
-  esac
-  bash "$entry" migrate-nft "${args[@]}" || return 1
-  read -rp '预览通过。确认有云控制台及白名单 SSH 入口，是否进入执行确认？[y/N]: ' choice || return 1
-  [[ "$choice" == [Yy] ]] || { echo '已取消，未修改规则。'; return 0; }
-  echo '迁移程序会再次要求输入 MIGRATE-NFT，且不会自动确认保留新规则。'
-  bash "$entry" migrate-nft "${args[@]}" --execute || return 1
-  marker=$(mktemp -d "$BACKUP_ROOT/step6_nft-migration.XXXXXXXX") || return 1
-  printf '%s\n' nft > "$marker/firewall-backend" || return 1
-  printf '%s\n' "$marker" > "$BACKUP_ROOT/step6_latest" || return 1
 }
 
 run_firewall() (
   set -e
   command=$1
-  caller=${2:-automatic}
   bundle=$(mktemp -d)
   trap 'rm -rf -- "$bundle"' EXIT
   for part in firewall-backend.sh cloudflare-ssh.sh; do
-    wget -q -O "$bundle/$part" "$REPO_RAW/$part" || return 1
+    fetch_firewall_part "$part" "$bundle" || return 1
   done
   backend=$(bash "$bundle/cloudflare-ssh.sh" --backend) || return 1
   echo "检测到防火墙后端：$backend"
@@ -376,29 +344,14 @@ run_firewall() (
     iptables) parts='cloudflare-ssh-iptables.sh'; [ "$command" != check ] || parts="$parts ssh-whitelist-check-iptables.sh" ;;
   esac
   for part in $parts; do
-    wget -q -O "$bundle/$part" "$REPO_RAW/$part" || return 1
+    fetch_firewall_part "$part" "$bundle" || return 1
   done
   if [ "$command" = apply ]; then
-    if [ "$backend" = nft ]; then
-      probe=0
-      bash "$bundle/cloudflare-ssh-nft.sh" migration-status || probe=$?
-      case "$probe" in
-        0) ;;
-        3)
-          if [ "$caller" = menu ]; then
-            offer_nft_migration "$bundle/cloudflare-ssh.sh"
-            return $?
-          fi
-          echo '检测到旧版防火墙；“全部执行”不会迁移。请单独进入菜单 6 预览。' >&2
-          return 1 ;;
-        *) echo '无法检查旧规则状态；未应用防火墙。' >&2; return 1 ;;
-      esac
-    fi
     backup_step 6 || return 1
     printf '%s\n' "$backend" > "$(cat "$BACKUP_ROOT/step6_latest")/firewall-backend" || return 1
     bash "$bundle/cloudflare-ssh.sh" apply
   else
-    wget -q -O "$bundle/ssh-whitelist-check.sh" "$REPO_RAW/ssh-whitelist-check.sh" || return 1
+    fetch_firewall_part ssh-whitelist-check.sh "$bundle" || return 1
     bash "$bundle/ssh-whitelist-check.sh"
   fi
 )
@@ -466,7 +419,7 @@ while true; do
       run_script_without_backup "xanmod.sh"
       ;;
     6|7)
-      run_firewall apply menu || echo "防火墙未完成；请查看上方信息。"
+      run_firewall apply || echo "防火墙未完成；请查看上方信息。"
       ;;
     8)
       run_firewall check || echo "检查未完成；请查看上方信息。"
@@ -474,7 +427,9 @@ while true; do
     9)
       run_step 1 "sshd-secure-setup.sh"
       run_step 2 "cake.sh"
-      if fw_type=$(run_firewall backend | tail -n 1) && [ "$fw_type" = iptables ]; then
+      if [[ $(iptables -V 2>/dev/null) == *legacy* ]] &&
+         [[ $(ip6tables -V 2>/dev/null) == *legacy* ]] &&
+         fw_type=$(run_firewall backend | tail -n 1) && [ "$fw_type" = iptables ]; then
         run_step 3 "fail2ban.sh" || echo "Fail2Ban 未完成；继续其他项目。"
       else
         echo "跳过仅兼容 iptables-legacy 的 Fail2Ban 扩展；不会切换后端。"

@@ -1213,36 +1213,10 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
-  run tee /etc/systemd/system/fwguard-firewall-repair.service >/dev/null <<EOF
-[Unit]
-Description=在 1Panel 防火墙加载后恢复 fwguard 规则
-After=network-online.target 1panel.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$INSTALL_PATH repair
-EOF
-
-  run tee /etc/systemd/system/fwguard-firewall-repair.timer >/dev/null <<EOF
-[Unit]
-Description=检查并恢复 fwguard 防火墙规则
-
-[Timer]
-OnBootSec=75sec
-OnUnitActiveSec=60sec
-AccuracySec=10sec
-Unit=fwguard-firewall-repair.service
-
-[Install]
-WantedBy=timers.target
-EOF
-
   run systemctl daemon-reload
   run systemctl enable fwguard-ipset-restore.service
   run systemctl restart fwguard-ipset-restore.service
   run systemctl enable --now fwguard-ipset-refresh.timer
-  run systemctl enable --now fwguard-firewall-repair.timer
   run systemctl enable netfilter-persistent.service >/dev/null 2>&1 || true
 }
 
@@ -1554,6 +1528,31 @@ EOF
 EOF
 }
 
+retire_repair_units() {
+  local unit status dir=/etc/systemd/system
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "[演练模式] 不清理旧版每分钟修复任务。"
+    return 0
+  fi
+  for unit in fwguard-firewall-repair.timer fwguard-firewall-repair.service; do
+    status=$(systemctl show -p LoadState --value "$unit") || return 1
+    if [[ "$status" == loaded ]]; then
+      if [[ "$unit" == *.timer ]]; then
+        run systemctl disable --now "$unit" || return 1
+      else
+        run systemctl stop "$unit" || return 1
+      fi
+    elif [[ "$status" != not-found && "$status" != masked ]]; then
+      echo "无法确认旧单元状态：$unit ($status)" >&2
+      return 1
+    fi
+    if [[ -f "$dir/$unit" && ! -L "$dir/$unit" ]]; then
+      run rm -f "$dir/$unit" || return 1
+    fi
+  done
+  run systemctl daemon-reload
+}
+
 apply_rules() {
   validate_script_source
   need_root
@@ -1565,6 +1564,8 @@ apply_rules() {
   set_stage "读取 SSH 中国 IP 白名单策略"
   prompt_ssh_cn_whitelist
   normalize_cloudflare_asns
+  set_stage "清理旧版每分钟修复任务"
+  retire_repair_units
   set_stage "备份当前防火墙规则"
   backup_rules
   start_rollback_guard
@@ -1629,14 +1630,16 @@ EOF
 }
 
 main() {
-  local version
+  local version v6_version
   case "${1:-apply}" in
     -h|--help|help) usage; return ;;
   esac
-  if command -v iptables >/dev/null 2>&1; then
+  if command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1; then
     version="$(iptables -V)"
-    if [[ "$version" == *nf_tables* ]]; then
-      echo "当前是 nft 后端。请使用 cloudflare-ssh.sh 自动选择，不会切换后端。" >&2
+    v6_version="$(ip6tables -V)"
+    if { [[ "$version" == *nf_tables* ]] && [[ "$v6_version" != *nf_tables* ]]; } ||
+       { [[ "$version" != *nf_tables* ]] && [[ "$v6_version" == *nf_tables* ]]; }; then
+      echo "IPv4 和 IPv6 的 iptables 后端不同；未修改规则。" >&2
       exit 1
     fi
   fi

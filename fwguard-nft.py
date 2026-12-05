@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 TABLE = 'fwguard_nft'
 STATE_DIR = Path('/var/lib/fwguard-nft')
 UNIT_DIR = Path('/etc/systemd/system')
@@ -478,7 +478,7 @@ def active_old_timer():
 def preflight(allow):
     unit = active_old_timer()
     if unit:
-        raise Error(f'旧版定时器 {unit} 仍在运行或启用；请先预览 migrate-nft，不并行接管。')
+        raise Error(f'旧版定时器 {unit} 仍在运行或启用；请继续用 iptables 脚本管理现有规则，不并行接管。')
     other = foreign_input()
     if other:
         say('发现其他入站基础链或 legacy 表：\n  ' + '\n  '.join(other))
@@ -501,7 +501,7 @@ ExecStart={exe} boot
 WantedBy=multi-user.target
 '''
     out = {'fwguard-nft-load.service': load.format(exe=INSTALL)}
-    for task, startup, interval, accuracy in [('repair', '75s', '60s', '1s'), ('refresh', '10min', '1d', '1min')]:
+    for task, startup, interval, accuracy in [('refresh', '10min', '1d', '1min')]:
         out[f'fwguard-nft-{task}.service'] = (f'[Unit]\nDescription=fwguard-nft {task}\nAfter=fwguard-nft-load.service\n'
             + ('Wants=network-online.target\nAfter=network-online.target\n' if task == 'refresh' else '')
             + f'[Service]\nType=oneshot\nTimeoutStartSec=2h\nExecStart={INSTALL} {task}\n')
@@ -514,6 +514,29 @@ def installed_owned():
     return INSTALL.is_file() and '"""Native nftables fwguard for Debian 12/13."""' in INSTALL.read_text(encoding='utf-8', errors='replace')[:200]
 
 
+RETIRED_REPAIR = ('fwguard-nft-repair.timer', 'fwguard-nft-repair.service')
+
+
+def retire_repair_units():
+    removed = False
+    for name in RETIRED_REPAIR:
+        p = UNIT_DIR / name
+        if p.is_symlink() or (p.exists() and not p.read_text(encoding='utf-8').startswith(OWNER + '\n')):
+            raise Error(f'拒绝删除非本脚本管理的单元：{p}')
+        if name.endswith('.timer'):
+            if p.exists() or any(cmd('systemctl', action, '--quiet', name, check=False).returncode == 0
+                                 for action in ('is-active', 'is-enabled')):
+                cmd('systemctl', 'disable', '--now', name)
+        elif p.exists() or cmd('systemctl', 'is-active', '--quiet', name, check=False).returncode == 0:
+            # The retired worker may be waiting for our state lock. Stop it without queuing a repair.
+            cmd('systemctl', 'stop', name)
+        if p.exists():
+            p.unlink()
+            removed = True
+    if removed:
+        cmd('systemctl', 'daemon-reload')
+
+
 def install_units():
     units = services()
     for name in units:
@@ -522,13 +545,13 @@ def install_units():
             raise Error(f'拒绝覆盖非本脚本管理的单元：{p}')
     if INSTALL.is_symlink() or (INSTALL.exists() and not installed_owned()):
         raise Error(f'拒绝覆盖已有程序：{INSTALL}')
+    retire_repair_units()
     atomic(INSTALL, Path(__file__).read_text(encoding='utf-8'), 0o755)
     for name, unit in units.items():
         atomic(UNIT_DIR / name, unit, 0o644)
     cmd('systemctl', 'daemon-reload')
     cmd('systemctl', 'enable', 'fwguard-nft-load.service')
-    cmd('systemctl', 'enable', '--now', 'fwguard-nft-repair.timer', 'fwguard-nft-refresh.timer')
-    cmd('systemctl', 'is-active', '--quiet', 'fwguard-nft-repair.timer')
+    cmd('systemctl', 'enable', '--now', 'fwguard-nft-refresh.timer')
 
 
 def rollback_pending(s):
@@ -621,7 +644,7 @@ def confirm(s):
     if p.get('migration'):
         s['migration_backup'] = p['migration']
     save(s)
-    say('已确认；此版本将用于重启加载和每分钟自动修复。')
+    say('已确认；此版本将用于重启加载。')
 
 
 def repair(s, on_boot=False):
@@ -708,6 +731,7 @@ def uninstall(s):
     exists = (STATE_DIR / 'state.json').is_file()
     if not exists and current_table() is not None:
         raise Error('没有归属记录，拒绝删除现有同名表。')
+    retire_repair_units()
     owned = [p for name in services() if (p := UNIT_DIR / name).is_file() and not p.is_symlink()
              and p.read_text(encoding='utf-8').startswith(OWNER + '\n')]
     # Do not stop running oneshot workers: they may be waiting on this lock.
@@ -756,7 +780,7 @@ def diagnose(a, s):
         port = slot['config']['port'] if slot else None
         selected = [line for line in listening if 'sshd' in line or (port and re.search(rf':{port}\s', line))]
         say('SSH 相关监听：\n  ' + ('\n  '.join(selected) if selected else '未识别，请核对 ssh / ssh.socket'))
-    for task in ('load.service', 'repair.timer', 'refresh.timer'):
+    for task in ('load.service', 'refresh.timer'):
         status = cmd('systemctl', 'is-enabled', 'fwguard-nft-' + task, check=False).stdout.strip() or 'unknown'
         say(f'{task}: {status}')
     if t:
@@ -1162,7 +1186,7 @@ def old_ownership_reason():
 def check_old_ownership():
     reason = old_ownership_reason()
     if reason:
-        raise Error(f'{reason}；请先预览 cloudflare-ssh.sh migrate-nft。')
+        raise Error(f'{reason}；请继续用 iptables 脚本管理现有规则。')
 
 
 def migration_status():
@@ -1175,14 +1199,13 @@ def migration_status():
 
 
 
-def arguments(argv):
+def arguments(argv, *, _historical_migration=False):
     p = argparse.ArgumentParser(description='原生 nftables 防火墙（不带命令只显示帮助）')
     p.add_argument('--version', action='version', version=VERSION)
     sub = p.add_subparsers(dest='action')
     a = sub.add_parser('apply', help='下载和预检后，暂时应用，等待 confirm')
-    sub.add_parser('migration-status', help='只读检查是否存在旧部署；退出码 3 表示应预览迁移')
-    m = sub.add_parser('migrate-nft', help='预览或执行旧规则迁移到原生 nft')
-    for parser in (a, m):
+    m = sub.add_parser('migrate-nft') if _historical_migration else None
+    for parser in (a, m) if m else (a,):
         parser.add_argument('--ssh-port', help='实际 SSH 服务端口，非交互首次必填')
         parser.add_argument('--cn-mode', choices=['none', 'all', 'province'])
         parser.add_argument('--provinces', help='省份名称、拼音或代码，空格分隔')
@@ -1192,8 +1215,9 @@ def arguments(argv):
         parser.add_argument('--rollback-seconds')
     a.add_argument('--allow-existing-input', action='store_true', help='显式允许与其他入站链共存')
     a.add_argument('--check-only', action='store_true', help='下载、MTU 探测和 nft 预检，不改防火墙或服务')
-    m.add_argument('--execute', action='store_true', help='显式执行；仍需在终端确认，默认只预览')
-    m.add_argument('--keep-tcp', action='append', default=[], metavar='CIDR@PORT', help='逐条保留已存在的简单 TCP 放行规则（不包含 SSH）')
+    if m:
+        m.add_argument('--execute', action='store_true', help='显式执行；仍需在终端确认，默认只预览')
+        m.add_argument('--keep-tcp', action='append', default=[], metavar='CIDR@PORT', help='逐条保留已存在的简单 TCP 放行规则（不包含 SSH）')
     d = sub.add_parser('diagnose', aliases=['diag'], help='查看规则、监听和冲突，支持 --ip')
     d.add_argument('--ip')
     d.add_argument('--sample-limit', default=0, type=lambda v: bounded(v, 0, 9999, '样例数量'))
@@ -1215,18 +1239,13 @@ def main(argv=None):
     if os.geteuid() != 0:
         raise Error('此操作需要 root。')
     needed = ['nft', 'systemctl']
-    if a.action in ('apply', 'refresh') or a.action == 'migrate-nft' and a.execute:
+    if a.action in ('apply', 'refresh'):
         needed.append('curl')
-    if a.action == 'apply' or a.action == 'migrate-nft' and a.execute:
+    if a.action == 'apply':
         needed.append('systemd-run')
     missing = [n for n in needed if not shutil.which(n)]
     if missing:
         raise Error('缺少命令：' + ', '.join(missing) + '。请先按说明手动安装依赖。')
-    if a.action == 'migration-status':
-        return migration_status()
-    if a.action == 'migrate-nft':
-        migrate_nft(a)
-        return 0
     if a.action == 'apply':
         apply(a)
         return 0

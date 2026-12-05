@@ -162,7 +162,8 @@ class Operations(unittest.TestCase):
         write.assert_called_once_with(original)
         self.assertIsNone(s['pending'])
         save.assert_called_once()
-        self.assertIn('OnUnitInactiveSec=60s', f.services()['fwguard-nft-repair.timer'])
+        self.assertNotIn('fwguard-nft-repair.timer', f.services())
+        self.assertNotIn('fwguard-nft-repair.service', f.services())
 
     def test_drift_repairs_only_when_needed(self):
         original = slot()

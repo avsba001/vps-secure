@@ -102,7 +102,7 @@ COMMIT
 
     def test_preview_calls_only_validation_and_does_not_download_or_commit(self):
         inv = {'snapshots': [entry()], 'persisted': [], 'units': {}}
-        args = f.arguments(['migrate-nft', '--ssh-port', '22', '--cn-mode', 'none'])
+        args = f.arguments(['migrate-nft', '--ssh-port', '22', '--cn-mode', 'none'], _historical_migration=True)
         with patch.object(f, 'state', return_value={'good': None, 'pending': None}), patch.object(f, 'current_table', return_value=None), \
              patch.object(f, 'migration_inventory', return_value=inv), patch.object(f, 'legacy_batch') as validation, \
              patch.object(f, 'migration_backup') as backup, patch.object(f, 'get_lists') as download, patch.object(f, 'commit_apply') as commit:

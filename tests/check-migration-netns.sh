@@ -22,6 +22,17 @@ for flavor in ("legacy", "nft"):
     f.cmd(r["restore"], data=m.SAVED)
     raw = f.cmd(r["save"]).stdout
     r["scope"] = f.old_rule_scope(raw)
+    r["raw"] = raw
+    try:
+        f.require_whole_host_safe({"snapshots": [r], "persisted": []})
+    except f.Error as e:
+        assert "FORWARD" in str(e) and "PREROUTING" in str(e)
+    else:
+        raise AssertionError(flavor + " unexpectedly allowed cutover with FORWARD and NAT")
+    # Ignore timestamp-only comment differences between iptables-save calls.
+    meaningful = lambda s: [line for line in s.splitlines() if line and not line.startswith("#")]
+    assert meaningful(raw) == meaningful(f.cmd(r["save"]).stdout)
+    print("PASS:", flavor, "whole-host guard preserves existing FORWARD and NAT")
     assert len(r["scope"]["rules"]) == 2 and len(r["scope"]["mss"]) == 1
     f.legacy_batch(r, "clear", test=True)
     f.legacy_batch(r, "clear")

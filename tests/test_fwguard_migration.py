@@ -38,6 +38,39 @@ def entry():
 
 
 class Migration(unittest.TestCase):
+    def test_whole_host_refuses_to_touch_forward_and_nat(self):
+        inv = {'snapshots': [entry()], 'persisted': []}
+        with self.assertRaises(f.Error) as error:
+            f.require_whole_host_safe(inv)
+        self.assertIn('FORWARD', str(error.exception))
+        self.assertIn('PREROUTING', str(error.exception))
+        self.assertIn('--to-ports 644', str(error.exception))
+
+    def test_persisted_nat_blocks_even_if_runtime_empty(self):
+        inv = {'snapshots': [], 'persisted': [{'path': '/etc/iptables/rules.v6', 'text': SAVED}]}
+        with self.assertRaisesRegex(f.Error, 'rules.v6'):
+            f.require_whole_host_safe(inv)
+
+    def test_supported_legacy_only_input_and_mss(self):
+        safe = '''*filter
+:INPUT DROP [0:0]
+:FORWARD ACCEPT [0:0]
+:FWGUARD_INPUT - [0:0]
+-A INPUT -j FWGUARD_INPUT
+-A FWGUARD_INPUT -j DROP
+COMMIT
+*mangle
+:POSTROUTING ACCEPT [0:0]
+:VPSC_MSS - [0:0]
+-A POSTROUTING -j VPSC_MSS
+-A VPSC_MSS -j ACCEPT
+COMMIT
+'''
+        self.assertEqual([], f.whole_host_blockers(safe))
+        with patch.object(f, 'old_frontends', return_value=[dict(entry(), raw=safe, scope=f.old_rule_scope(safe))]):
+            with self.assertRaisesRegex(f.Error, 'iptables-legacy-save'):
+                f.verify_cutover()
+
     def test_clear_and_restore_scope_leave_unrelated_tables_intact(self):
         scope = f.old_rule_scope(SAVED)
         self.assertEqual('DROP', scope['policy'])

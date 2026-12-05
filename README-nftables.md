@@ -48,7 +48,7 @@
 
 ## 从 iptables 迁移到原生 nftables
 
-普通 `apply` 不改变系统的 `iptables` alternatives。显式迁移也不重指向系统命令；它把宿主机入站过滤从旧 iptables 规则交给原生 `nft`，同时保留 Docker 等不在 INPUT 的规则。
+普通 `apply` 不改变系统的 `iptables` alternatives。`migrate-nft` 是显式整机切换入口：只有当检查确认旧后端没有需要额外转换的功能时才允许切换；不改 `iptables` 命令指向，也不卸载内核模块。
 
 ```sh
 # 只预览、检查旧规则批次，不改规则或服务；22 换成实际 SSH 端口
@@ -58,9 +58,9 @@ sudo bash cloudflare-ssh.sh migrate-nft --ssh-port 22 --cn-mode none
 sudo bash cloudflare-ssh.sh migrate-nft --ssh-port 22 --cn-mode none --execute
 ```
 
-迁移分别检查可用的 `iptables-legacy` 与 `iptables-nft` 前端及其 IPv6 版本。执行前备份完整的运行规则、相关持久化文件、可用的 `ipset` 集合、nft 规则和旧服务状态到 `/var/lib/fwguard-nft/migration-*/backup.json`，并校验旧规则清理和恢复批次。然后先启用原生规则，再暂停旧版 fwguard 定时器，撤下旧 `filter/INPUT` 规则与旧 MSS 挂接，并清理 `/etc/iptables/rules.v4` / `rules.v6` 的对应范围。保留 `FORWARD`、NAT、独立规则链及地址集合；旧自定义链可能仍存在，但不再由旧 `INPUT` 引用。
+迁移分别检查可用的 `iptables-legacy` 与 `iptables-nft` 前端及其 IPv6 版本。执行前备份完整的运行规则、相关持久化文件、可用的 `ipset` 集合、nft 规则和旧服务状态到 `/var/lib/fwguard-nft/migration-*/backup.json`，并校验旧规则清理和恢复批次。然后先启用原生规则，再暂停旧版 fwguard 定时器，撤下旧 `filter/INPUT` 规则与旧 MSS 挂接，并清理 `/etc/iptables/rules.v4` / `rules.v6` 的对应范围。**当前版本不自动转换旧 FORWARD 和 NAT。** 如果旧运行规则或持久化文件里有 FORWARD、NAT、非默认转发策略、未知自定义链或其他无法验证的规则，整个迁移会在修改前停止并列出阻塞项。已使用原生 nft 表管理且不属于旧兼容前端的转发/NAT 表不在修改范围内。通过检查的环境中，工具禁用旧 fwguard 加载任务并屏蔽已安装的 `netfilter-persistent`，不会执行可能清空规则的服务停止操作。旧内核空表、默认 ACCEPT 链和不再挂接的旧 fwguard 自定义链可能仍可见，但不再执行旧过滤策略。
 
-手动规则默认只放在备份里。预览里确实存在的简单源网段 TCP 放行，可以逐条加 `--keep-tcp CIDR@端口`；不允许通过此参数给 SSH 绕过白名单。其他复杂规则只列出，不自动转换。若识别到其他原生入站基础链，或 UFW、firewalld、Fail2Ban、1Panel 等可能重写入站规则的服务，工具会停止，由管理员先安排共存或迁移。旧 IPv6 入站规则存在时必须同时迁移 IPv6。
+手动规则默认只放在备份里。预览里确实存在的简单源网段 TCP 放行，可以逐条加 `--keep-tcp CIDR@端口`；不允许通过此参数给 SSH 绕过白名单。其他复杂规则只列出，不自动转换。若识别到其他原生入站基础链，或 UFW、firewalld、Fail2Ban、1Panel、Docker、Podman、libvirt 或 kubelet 等可能重建旧规则的服务，工具会停止，由管理员先安排共存或迁移。旧 IPv6 入站规则存在时必须同时迁移 IPv6。
 
 保持现有 SSH 会话打开，从白名单来源新建另一条连接验证。确认后运行 `sudo /usr/local/sbin/fwguard-nft confirm`。未确认自动回滚；要立即恢复可执行 `sudo /usr/local/sbin/fwguard-nft rollback`。回滚先恢复旧规则，再撤下新表。如果第三方在迁移期间并发修改了同一批旧规则，脚本会保留 nft 防护并报错，需通过控制台核对备份。
 

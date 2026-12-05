@@ -604,6 +604,8 @@ def confirm(s):
         raise Error('确认窗口已过期。')
     if p.get('migration') and not p.get('migration_ready'):
         raise Error('旧规则清理尚未完成，不允许确认迁移。')
+    if p.get('migration') and p.get('migration_ready'):
+        verify_cutover()
     candidate = p['candidate']
     if not candidate['digest'] or digest(current_table()) != candidate['digest']:
         raise Error('候选表与应用时不一致；不允许确认，请检查或回滚。')
@@ -755,7 +757,67 @@ def diagnose(a, s):
                 say(cmd('nft', '-a', 'list', 'chain', 'inet', TABLE, name).stdout.strip())
 
 
-# Legacy cutover helpers. Only filter/INPUT and the old fwguard MSS hook are owned.
+# Whole-host cutover is supported only when non-fwguard legacy traffic has
+# nothing to translate. A neutral ACCEPT policy is not an old active rule.
+OLD_LOADERS = ('netfilter-persistent.service', 'fwguard-ipset-restore.service')
+OLD_FILTER_CHAINS = {'FWGUARD_INPUT', 'FWGUARD_INPUT_V6', 'SSH_CF_ASN_GUARD', 'SSH_CF_ASN_GUARD_V6',
+                     'SSH_CF_CN_GUARD', 'SSH_CF_CN_GUARD_V6', 'CN_ICMP_DROP', 'CN_ICMP_DROP_V6'}
+
+
+def whole_host_blockers(text):
+    """List anything we cannot prove safe to retire without translation."""
+    table = ''
+    failures = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('*'):
+            table = line[1:]
+            continue
+        if line == 'COMMIT':
+            table = ''
+            continue
+        if line.startswith(':'):
+            chain, policy, *_ = line[1:].split()
+            if policy == 'ACCEPT' or (table == 'filter' and chain == 'INPUT' and policy == 'DROP'):
+                continue
+            if policy == '-' and ((table == 'filter' and chain in OLD_FILTER_CHAINS) or
+                                  (table == 'mangle' and chain == 'VPSC_MSS')):
+                continue
+        elif line.startswith('-A '):
+            chain = line.split()[1]
+            if table == 'filter' and (chain == 'INPUT' or chain in OLD_FILTER_CHAINS):
+                continue
+            if table == 'mangle' and (chain == 'VPSC_MSS' or (chain == 'POSTROUTING' and
+                    re.fullmatch(r'-A POSTROUTING -j VPSC_MSS', line))):
+                continue
+        failures.append(f'{table}: {line}')
+    return failures
+
+
+def verify_cutover():
+    for row in old_frontends():
+        if has_old_scope(row['scope']) or whole_host_blockers(row['raw']):
+            raise Error(f'{row["save"]} 仍有生效的旧规则，不能确认整机切换。')
+    for unit in (*OLD_TIMERS, *OLD_LOADERS):
+        st = system_status(unit)
+        if st['is-enabled'] in ('enabled', 'enabled-runtime') or (unit in OLD_TIMERS and st['is-active'] == 'active'):
+            raise Error(f'{unit} 仍可自动加载旧规则，不能确认整机切换。')
+
+
+def require_whole_host_safe(inv):
+    failures = []
+    for source in [*inv['snapshots'], *inv['persisted']]:
+        text = source.get('raw', source.get('text')) or ''
+        label = source.get('save', source.get('path'))
+        failures.extend(f'{label}: {line}' for line in whole_host_blockers(text))
+    if failures:
+        raise Error('整机切换已停止：以下旧规则尚不能安全迁移。不会修改 FORWARD、NAT 或现有配置。\n  ' +
+                    '\n  '.join(failures[:30]) + (f'\n  ……另有 {len(failures) - 30} 项' if len(failures) > 30 else ''))
+
+
+# Legacy rollback deliberately edits only the tables managed by this project.
 OLD_TIMERS = ('fwguard-firewall-repair.timer', 'fwguard-ipset-refresh.timer')
 OLD_WORKERS = ('fwguard-firewall-repair.service', 'fwguard-ipset-refresh.service')
 OLD_FILES = (Path('/etc/fwguard-ipset/config'), Path('/etc/fwguard-ipset/pmtu-mss.conf'),
@@ -862,11 +924,13 @@ def migration_inventory():
                     r['version'] == (4 if x['chain']['family'] == 'ip' else 6) and '*filter\n' in r['raw'] for r in snapshots))
            for x in nft_before):
         raise Error('发现其他原生 nft 入站链，或无法确认归属的兼容链。请先由控制台解决共存关系。')
-    for unit in ('ufw.service', 'firewalld.service', 'fail2ban.service', '1panel.service'):
+    for unit in ('ufw.service', 'firewalld.service', 'fail2ban.service', '1panel.service', 'docker.service',
+                 'docker.socket', 'podman.service', 'podman.socket', 'libvirtd.service', 'libvirtd.socket',
+                 'virtnetworkd.service', 'virtnetworkd.socket', 'kubelet.service'):
         status = system_status(unit)
         if status['is-active'] in ('active', 'activating', 'reloading') or status['is-enabled'] in ('enabled', 'enabled-runtime'):
             raise Error(f'{unit} 可能改写入站规则；本工具不接管这个服务，请先人工规划。')
-    units = {unit: system_status(unit) for unit in (*OLD_TIMERS, *OLD_WORKERS)}
+    units = {unit: system_status(unit) for unit in (*OLD_TIMERS, *OLD_WORKERS, *OLD_LOADERS)}
     for unit, status in units.items():
         if status['is-enabled'] not in ('', 'not-found', 'disabled', 'enabled', 'enabled-runtime', 'static', 'masked', 'masked-runtime') or status['is-active'] not in ('', 'active', 'inactive', 'failed'):
             raise Error(f'旧单元状态不支持或仍在变化：{unit} {status}。')
@@ -875,7 +939,9 @@ def migration_inventory():
     if not shutil.which('ipset') and any('--match-set' in r['raw'] for r in snapshots):
         raise Error('旧规则引用 ipset，但无法备份地址集合。')
     sets = cmd('ipset', 'save').stdout if shutil.which('ipset') else None
-    return {'snapshots': snapshots, 'persisted': persisted, 'aux': aux, 'units': units, 'ipset': sets, 'nft': nft_before}
+    inv = {'snapshots': snapshots, 'persisted': persisted, 'aux': aux, 'units': units, 'ipset': sets, 'nft': nft_before}
+    require_whole_host_safe(inv)
+    return inv
 
 
 def migration_sources(s):
@@ -933,7 +999,7 @@ def migration_preview(inv, cfg, retained):
             for line in old['rules'] + [m[1] for m in old['mss']]:
                 say('  ' + line)
     say('原生 nft 保留的手动规则：' + (str(retained) if retained else '无'))
-    say('不切换系统 alternatives；不删除 FORWARD、NAT、其他独立链或 ipset 集合。')
+    say('整机切换：预检未发现必须翻译的旧 FORWARD、NAT 或其他非本项目规则。不会修改 alternatives。')
 
 
 def snapshot_fingerprint(inv):
@@ -965,6 +1031,14 @@ def quiesce_legacy(inv):
     for unit in OLD_WORKERS:
         if system_status(unit)['is-active'] not in ('', 'inactive', 'failed'):
             cmd('systemctl', 'stop', unit)
+    for unit in OLD_LOADERS:
+        status = inv['units'][unit]
+        if status['is-enabled'] in ('enabled', 'enabled-runtime'):
+            # Never stop netfilter-persistent: its ExecStop may flush unrelated rules.
+            cmd('systemctl', 'disable', *(['--runtime'] if status['is-enabled'] == 'enabled-runtime' else []), unit)
+    status = inv['units']['netfilter-persistent.service']
+    if status['is-enabled'] not in ('', 'not-found', 'masked', 'masked-runtime'):
+        cmd('systemctl', 'mask', 'netfilter-persistent.service')
 
 
 def persist_old_scope(inv, restore):
@@ -1007,6 +1081,13 @@ def restore_migration(name):
         if old_rule_scope(cmd(row['save']).stdout) != orig:
             raise Error('旧入站规则未恢复到备份状态；保留 nft 防护并停止回滚。')
     persist_old_scope(inv, restore=True)
+    status = inv['units'].get('netfilter-persistent.service', {})
+    if status.get('is-enabled') not in (None, '', 'not-found', 'masked', 'masked-runtime') and system_status('netfilter-persistent.service')['is-enabled'] == 'masked':
+        cmd('systemctl', 'unmask', 'netfilter-persistent.service')
+    for unit in OLD_LOADERS:
+        st = inv['units'].get(unit, {})
+        if st.get('is-enabled') in ('enabled', 'enabled-runtime'):
+            cmd('systemctl', 'enable', *(['--runtime'] if st['is-enabled'] == 'enabled-runtime' else []), unit)
     for unit in OLD_TIMERS:
         st = inv['units'][unit]
         if st['is-enabled'] in ('enabled', 'enabled-runtime'):
@@ -1052,6 +1133,7 @@ def migrate_nft(a):
                 if has_old_scope(old_rule_scope(cmd(row['save']).stdout)):
                     raise Error('仍有旧入站规则或 MSS 挂接，不能确认迁移。')
             persist_old_scope(inv, restore=False)
+            verify_cutover()
             s['pending']['migration_ready'] = True
             save(s)
             say('已撤下旧入站规则。请从白名单来源新建 SSH 连接验证，再确认；超时将恢复旧规则。')

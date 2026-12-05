@@ -467,10 +467,18 @@ def foreign_input():
     return sorted(found)
 
 
+def active_old_timer():
+    for unit in OLD_TIMERS:
+        if any(cmd('systemctl', action, '--quiet', unit, check=False).returncode == 0
+               for action in ('is-active', 'is-enabled')):
+            return unit
+    return None
+
+
 def preflight(allow):
-    for unit in ('fwguard-firewall-repair.timer', 'fwguard-ipset-refresh.timer'):
-        if any(cmd('systemctl', action, '--quiet', unit, check=False).returncode == 0 for action in ('is-active', 'is-enabled')):
-            raise Error(f'旧版定时器 {unit} 仍在运行或启用；请先制定迁移方案，不并行接管。')
+    unit = active_old_timer()
+    if unit:
+        raise Error(f'旧版定时器 {unit} 仍在运行或启用；请先预览 migrate-nft，不并行接管。')
     other = foreign_input()
     if other:
         say('发现其他入站基础链或 legacy 表：\n  ' + '\n  '.join(other))
@@ -1142,12 +1150,28 @@ def migrate_nft(a):
             raise
 
 
-def check_old_ownership():
+def old_ownership_reason():
     if any(has_old_scope(r['scope']) for r in old_frontends()):
-        raise Error('仍有 iptables 入站策略；先预览 cloudflare-ssh.sh migrate-nft，再决定是否迁移。')
+        return '仍有 iptables 入站策略'
     for path in (Path('/etc/iptables/rules.v4'), Path('/etc/iptables/rules.v6')):
         if path.is_file() and has_old_scope(old_rule_scope(path.read_text(encoding='utf-8'))):
-            raise Error('检测到旧 iptables 持久化入站策略；请先评估 migrate-nft。')
+            return f'检测到旧 iptables 持久化入站策略：{path}'
+    return None
+
+
+def check_old_ownership():
+    reason = old_ownership_reason()
+    if reason:
+        raise Error(f'{reason}；请先预览 cloudflare-ssh.sh migrate-nft。')
+
+
+def migration_status():
+    unit = active_old_timer()
+    reason = f'旧版定时器 {unit} 仍在运行或启用' if unit else old_ownership_reason()
+    if reason:
+        print(reason, file=sys.stderr)
+        return 3  # Menu protocol: the native apply is blocked by a legacy deployment.
+    return 0
 
 
 
@@ -1156,7 +1180,8 @@ def arguments(argv):
     p.add_argument('--version', action='version', version=VERSION)
     sub = p.add_subparsers(dest='action')
     a = sub.add_parser('apply', help='下载和预检后，暂时应用，等待 confirm')
-    m = sub.add_parser('migrate-nft', help='预览或执行旧 INPUT 迁移到原生 nft')
+    sub.add_parser('migration-status', help='只读检查是否存在旧部署；退出码 3 表示应预览迁移')
+    m = sub.add_parser('migrate-nft', help='预览或执行旧规则迁移到原生 nft')
     for parser in (a, m):
         parser.add_argument('--ssh-port', help='实际 SSH 服务端口，非交互首次必填')
         parser.add_argument('--cn-mode', choices=['none', 'all', 'province'])
@@ -1197,6 +1222,8 @@ def main(argv=None):
     missing = [n for n in needed if not shutil.which(n)]
     if missing:
         raise Error('缺少命令：' + ', '.join(missing) + '。请先按说明手动安装依赖。')
+    if a.action == 'migration-status':
+        return migration_status()
     if a.action == 'migrate-nft':
         migrate_nft(a)
         return 0

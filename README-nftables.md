@@ -50,6 +50,8 @@
 
 普通 `apply` 不改变系统的 `iptables` alternatives。`migrate-nft` 是显式整机切换入口：只有当检查确认旧后端没有需要额外转换的功能时才允许切换；不改 `iptables` 命令指向，也不卸载内核模块。
 
+工具箱菜单 `6` 在选用原生 nft 且检测到旧 iptables 部署时，会提供「预览迁移」或「返回」。预览通过后才会询问是否进入执行确认；菜单 `9` 不自动迁移。已选到 `iptables-legacy` 但想主动改用原生 nft 时，可以直接用下面的命令。
+
 ```sh
 # 只预览、检查旧规则批次，不改规则或服务；22 换成实际 SSH 端口
 sudo bash cloudflare-ssh.sh migrate-nft --ssh-port 22 --cn-mode none

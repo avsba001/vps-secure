@@ -199,54 +199,22 @@ iptables_backend() {
     fi
 }
 
-switch_to_iptables_legacy() {
-    local alt legacy
-
-    if ! command -v update-alternatives >/dev/null 2>&1; then
-        echo "❌ 缺少 update-alternatives，无法自动切换到 iptables-legacy"
+ensure_iptables_firewall_backend() {
+    local backend base
+    base="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    if [ -r "$base/firewall-backend.sh" ]; then
+        source "$base/firewall-backend.sh"
+        backend="$(fwguard_backend)" || exit 1
+    else
+        backend="$(iptables_backend)"
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nftables.service 2>/dev/null; then
+            backend=nft
+        fi
+    fi
+    if [ "$backend" != iptables ]; then
+        echo '当前不是 iptables-legacy。本仓库的 Fail2Ban 扩展依赖 legacy ipset，已停止；不会切换后端或禁用 nftables。' >&2
         exit 1
     fi
-
-    for alt in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore; do
-        legacy="/usr/sbin/${alt}-legacy"
-        if [ -x "${legacy}" ]; then
-            update-alternatives --set "${alt}" "${legacy}"
-        fi
-    done
-
-    systemctl disable --now nftables >/dev/null 2>&1 || true
-}
-
-ensure_iptables_firewall_backend() {
-    local backend choice
-
-    backend="$(iptables_backend)"
-    echo "===> 当前 iptables 后端: ${backend} ($(iptables -V 2>/dev/null || echo unknown))"
-    case "${backend}" in
-        iptables)
-            ;;
-        nft)
-            read -rp "检测到当前使用 nft 后端。是否切换到 iptables-legacy 并禁用 nftables 服务？(y=是 / n=停止) [默认: y]: " choice
-            case "${choice:-y}" in
-                [Yy])
-                    switch_to_iptables_legacy
-                    if [ "$(iptables_backend)" != "iptables" ]; then
-                        echo "❌ 切换后仍未使用 iptables-legacy，请手动检查 update-alternatives"
-                        exit 1
-                    fi
-                    echo "✅ 已切换到 iptables-legacy，并已尝试禁用 nftables 服务。"
-                    ;;
-                *)
-                    echo "❌ 已停止。请先切换到 iptables-legacy。"
-                    exit 1
-                    ;;
-            esac
-            ;;
-        *)
-            echo "❌ 无法识别当前 iptables 后端"
-            exit 1
-            ;;
-    esac
 }
 
 prompt_cloudflare_fail2ban_ipset_whitelist() {
@@ -269,12 +237,12 @@ EOF
     esac
 }
 
+ensure_iptables_firewall_backend
 echo "===> 安装/更新依赖"
 apt update && apt install -y rsyslog ufw fail2ban ipset
 mkdir -p /etc/ipset
 backup_existing_configs
 cleanup_legacy_fail2ban_configs
-ensure_iptables_firewall_backend
 prompt_cloudflare_fail2ban_ipset_whitelist
 
 # ==================== IPset 动态控制核心 ====================

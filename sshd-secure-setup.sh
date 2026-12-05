@@ -519,10 +519,59 @@ simulate_apt_upgrade () {
   done <<< "$APT_PLAN"
 }
 
+apply_gssapi_cleanup () (
+  local config backup staged prefix i committed=0
+  local -a files=() backups=() candidates=() changed=()
+  local -A created=()
+  rollback_gssapi_cleanup () {
+    local rc=$? i path
+    trap '' HUP INT TERM
+    if (( ! committed )); then
+      for ((i=${#changed[@]}-1; i>=0; i--)); do
+        local j=${changed[i]}
+        [[ ! -e ${candidates[j]} ]] || continue
+        if mv -fT -- "${backups[j]}" "${files[j]}"; then
+          printf '已恢复：%s\n' "${files[j]}" >&2
+        else
+          printf '恢复失败：%s；请从 %s 手动恢复，勿重启 SSH。\n' "${files[j]}" "${backups[j]}" >&2
+        fi
+      done
+    fi
+    for path in "${!created[@]}"; do rm -f -- "$path" || :; done
+    exit "$rc"
+  }
+  trap rollback_gssapi_cleanup EXIT
+  trap 'exit 2' HUP INT TERM
+  for config in "${!cleanup[@]}"; do
+    [[ -f $config && ! -L $config ]] || exit 2
+    # Hidden siblings stay out of typical Include globs and allow atomic replacement.
+    prefix="${config%/*}/.${config##*/}"
+    backup=$(mktemp -- "$prefix.before-gssapi-cleanup.XXXXXXXX") || exit 2
+    cp --preserve=all -- "$config" "$backup" || exit 2
+    printf 'GSSAPI 清理备份：%s\n' "$backup"
+    # Recheck the exact lines the user reviewed before staging any edits.
+    [[ $(LC_ALL=C grep -inE -- "$gssapi_re" "$backup") == "${cleanup[$config]}" ]] || exit 2
+    staged=$(mktemp -- "$prefix.gssapi-stage.XXXXXXXX") || exit 2
+    created["$staged"]=1
+    cp --preserve=all -- "$backup" "$staged" &&
+      LC_ALL=C sed -E "/$disabled_re/I s/^/# /" -- "$backup" > "$staged" || exit 2
+    files+=("$config") backups+=("$backup") candidates+=("$staged")
+  done
+  for i in "${!files[@]}"; do
+    [[ ! -L ${files[i]} ]] && cmp -s -- "${files[i]}" "${backups[i]}" || exit 2
+    changed+=("$i")
+    mv -fT -- "${candidates[i]}" "${files[i]}" || exit 2
+  done
+  validate_sshd_config "$SSHD_CONFIG" && check_apt_gssapi_transition verify || exit 2
+  committed=1
+)
+
 check_apt_gssapi_transition () {
-  local trace line config matches status blocked=0
+  local action=${1:-verify} trace line config matches status manual=0
+  local -A cleanup=()
   local included_re='^debug2: .* line [0-9]+: including (/.+)$'
-  local gssapi_re='^[[:blank:]]*GSSAPI[[:alnum:]]*([[:blank:]=]|$)'
+  local gssapi_re='^[[:blank:]]*GSSAPI[[:alnum:]]*([[:space:]=]|$)'
+  local disabled_re='^[[:blank:]]*GSSAPI(Authentication|KeyExchange)([[:blank:]]*=[[:blank:]]*|[[:blank:]]+)no([[:blank:]]+#.*|[[:space:]]*)$'
   local -A files=(["$SSHD_CONFIG"]=1)
   # Debian's standard server dropped GSSAPI; ~ also covers the backport revision.
   if ! dpkg --compare-versions "$APT_VERSION" ge '1:10.4p1-5~'; then return 0; fi
@@ -539,21 +588,34 @@ check_apt_gssapi_transition () {
   for config in "${!files[@]}"; do
     if matches=$(LC_ALL=C grep -inE -- "$gssapi_re" "$config"); then
       printf '新版 OpenSSH 不支持以下 GSSAPI 配置：%s\n%s\n' "$config" "$matches" >&2
-      blocked=1
+      cleanup["$config"]=$matches
+      if [[ -L $config || ! -f $config ]] ||
+         LC_ALL=C grep -qivE -- "^[0-9]+:${disabled_re#^}" <<< "$matches"; then
+        manual=1
+      fi
     else
       status=$?
       if ((status != 1)); then printf '无法检查 %s；未升级。\n' "$config" >&2; return 1; fi
     fi
   done
-  if ((blocked)); then
-    echo '未升级。如果不用 Kerberos，请备份并注释上述指令（即使值为 no），通过 sshd -t 校验后重试；依赖 Kerberos 请先规划迁移。' >&2
+  if (( ${#cleanup[@]} == 0 )); then return 0; fi
+  if ((manual)) || [[ $action != offer ]]; then
+    echo '未升级。仅明确设为 no 的 GSSAPIAuthentication 和 GSSAPIKeyExchange 可自动清理；其他情况请先检查配置及 Kerberos 登录依赖。' >&2
     return 1
   fi
+  confirm_yes '是否备份并注释上述已禁用的 GSSAPI 指令？此步骤不重启 SSH' || {
+    echo '已跳过 GSSAPI 清理和升级。'; return 1;
+  }
+  if ! apply_gssapi_cleanup; then
+    echo 'GSSAPI 清理未完成；已停止升级和加固。请检查以上备份或恢复提示。' >&2
+    return 2
+  fi
+  echo 'GSSAPI 清理完成，SSH 配置校验通过；未重启 SSH。即使跳过升级，已确认的清理仍保留。'
 }
 
 offer_apt_upgrade () {
   local previous_version=$APT_VERSION previous_suite=$APT_SUITE reviewed_plan
-  check_apt_gssapi_transition || return 1
+  check_apt_gssapi_transition offer || return "$?"
   if [[ $APT_BACKPORTS == disabled ]]; then
     confirm_yes "是否启用官方 $APT_SUITE 并模拟升级？" || { echo '已跳过启用源和升级。'; return 1; }
     enable_official_backports && refresh_official_indexes && select_official_version || return 1

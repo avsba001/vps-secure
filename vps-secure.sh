@@ -4,7 +4,7 @@ set -e
 ### ===== 基本信息 =====
 SCRIPT_NAME="vps-secure.sh"
 REPO_RAW="https://raw.githubusercontent.com/avsba001/vps-secure/main"
-LOCAL_VERSION="1.0.32"
+LOCAL_VERSION="1.0.33"
 
 ### ===== 防止无限自更新 =====
 if [ "$VPS_SECURE_UPDATED" != "1" ]; then
@@ -117,6 +117,14 @@ restore_from_backup() {
       systemctl restart fail2ban >/dev/null 2>&1 || true
       ;;
     6)
+      if [ -f "$dir/firewall-backend" ] && [ "$(cat "$dir/firewall-backend")" = nft ]; then
+        if [ -x /usr/local/sbin/fwguard-nft ]; then
+          /usr/local/sbin/fwguard-nft rollback
+          return $?
+        fi
+        echo '[ERROR] 未找到已安装的 nft 防火墙回滚程序。' >&2
+        return 1
+      fi
       [ -f "$dir/etc/iptables/rules.v4" ] && iptables-restore < "$dir/etc/iptables/rules.v4" || true
       if command -v ip6tables-restore >/dev/null 2>&1 && [ -f "$dir/etc/iptables/rules.v6" ]; then
         ip6tables-restore < "$dir/etc/iptables/rules.v6" || true
@@ -240,7 +248,12 @@ uninstall_fail2ban_config() {
 
 
 uninstall_cloudflare_ssh() {
-  if [ -x /usr/local/sbin/fwguard-firewall ]; then
+  if [ -x /usr/local/sbin/fwguard-nft ] && [ -x /usr/local/sbin/fwguard-firewall ]; then
+    echo '[ERROR] 同时存在两个版本，请核对后单独执行所需版本的 uninstall。' >&2
+    return 1
+  elif [ -x /usr/local/sbin/fwguard-nft ]; then
+    /usr/local/sbin/fwguard-nft uninstall
+  elif [ -x /usr/local/sbin/fwguard-firewall ]; then
     /usr/local/sbin/fwguard-firewall uninstall
   else
     echo "[ERROR] Unified firewall script is not installed; use rollback step 6 to restore the previous snapshot."
@@ -304,16 +317,50 @@ rollback_menu() {
   esac
 }
 
+run_firewall() (
+  set -e
+  command=$1
+  bundle=$(mktemp -d)
+  trap 'rm -rf -- "$bundle"' EXIT
+  for part in firewall-backend.sh cloudflare-ssh.sh; do
+    wget -q -O "$bundle/$part" "$REPO_RAW/$part" || return 1
+  done
+  backend=$(bash "$bundle/cloudflare-ssh.sh" --backend) || return 1
+  echo "检测到防火墙后端：$backend"
+  if [ "$command" = backend ]; then
+    printf '%s\n' "$backend"
+    return
+  fi
+  case "$backend" in
+    nft) parts='cloudflare-ssh-nft.sh fwguard-nft.py' ;;
+    iptables) parts='cloudflare-ssh-iptables.sh'; [ "$command" != check ] || parts="$parts ssh-whitelist-check-iptables.sh" ;;
+  esac
+  for part in $parts; do
+    wget -q -O "$bundle/$part" "$REPO_RAW/$part" || return 1
+  done
+  if [ "$command" = apply ]; then
+    backup_step 6 || return 1
+    printf '%s\n' "$backend" > "$(cat "$BACKUP_ROOT/step6_latest")/firewall-backend" || return 1
+    bash "$bundle/cloudflare-ssh.sh" apply
+  else
+    wget -q -O "$bundle/ssh-whitelist-check.sh" "$REPO_RAW/ssh-whitelist-check.sh" || return 1
+    bash "$bundle/ssh-whitelist-check.sh"
+  fi
+)
+
 run_step() {
   local step="$1"
   local script="$2"
 
-  backup_step "$step"
+  backup_step "$step" || return 1
   echo
   echo ">>> 准备执行: $script"
-  wget -q -O "$WORKDIR/$script" "$REPO_RAW/$script"
-  chmod +x "$WORKDIR/$script"
-  "$WORKDIR/$script"
+  wget -q -O "$WORKDIR/$script" "$REPO_RAW/$script" || return 1
+  chmod +x "$WORKDIR/$script" || return 1
+  if [ "$script" = fail2ban.sh ]; then
+    wget -q -O "$WORKDIR/firewall-backend.sh" "$REPO_RAW/firewall-backend.sh" || return 1
+  fi
+  "$WORKDIR/$script" || return $?
   echo ">>> $script 执行完成"
 }
 
@@ -328,7 +375,7 @@ run_script_without_backup() {
   echo ">>> $script 执行完成"
 }
 
-VERSION="1.0.32"
+VERSION="1.0.33"
 
 while true; do
   echo
@@ -357,25 +404,29 @@ while true; do
       run_step 2 "cake.sh"
       ;;
     3)
-      run_step 3 "fail2ban.sh"
+      run_step 3 "fail2ban.sh" || echo "Fail2Ban 未完成；请查看上方信息。"
       ;;
     4)
       echo "[INFO] XanMod 安装不提供自动回滚，继续执行。"
       run_script_without_backup "xanmod.sh"
       ;;
     6|7)
-      run_step 6 "cloudflare-ssh.sh"
+      run_firewall apply || echo "防火墙未完成；请查看上方信息。"
       ;;
     8)
-      run_script_without_backup "ssh-whitelist-check.sh"
+      run_firewall check || echo "检查未完成；请查看上方信息。"
       ;;
     9)
       run_step 1 "sshd-secure-setup.sh"
       run_step 2 "cake.sh"
-      run_step 3 "fail2ban.sh"
+      if fw_type=$(run_firewall backend | tail -n 1) && [ "$fw_type" = iptables ]; then
+        run_step 3 "fail2ban.sh" || echo "Fail2Ban 未完成；继续其他项目。"
+      else
+        echo "跳过仅兼容 iptables-legacy 的 Fail2Ban 扩展；不会切换后端。"
+      fi
       echo "[INFO] XanMod 安装不提供自动回滚，继续执行。"
       run_script_without_backup "xanmod.sh"
-      run_step 6 "cloudflare-ssh.sh"
+      run_firewall apply || echo "防火墙未完成；请查看上方信息。"
       ;;
     10)
       rollback_menu

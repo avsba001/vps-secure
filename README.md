@@ -43,7 +43,9 @@ bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/avsba001/
 - `cloudflare-ssh.sh` 自带回滚保护。应用后请按脚本提示确认 SSH 和网络正常，再执行确认命令保留规则。
 - The unified script applies and persists Cloudflare firewall and MSS rules together. If MTU is omitted, it probes IPv4 and IPv6 China-route targets separately; `PMTU_MTU`, `PMTU_IPV4_MTU`, and `PMTU_IPV6_MTU` override detection. `PMTU_FALLBACK_MTU` defaults to 1480 and is reported when probing fails. A systemd repair timer reapplies the hooks about 75 seconds after boot and every minute, covering firewall reloads by 1Panel.
 - 中国 IP ICMP 屏蔽已合并到 `cloudflare-ssh.sh`，不再提供独立 `cn-ipset.sh`。
-- 部分辅助脚本会检查当前 `iptables` 后端；`cloudflare-ssh.sh` 已恢复为最早版本的 iptables 规则流程，并在此基础上提供可选中国/省份 SSH 白名单。
+- 防火墙和白名单检查会自动选用当前后端，不会切换 alternatives 或停用 nftables。原生 nftables、活动的 nft 入站链或 iptables 的 `nf_tables` 后端都走 **原生 nft**；仅确认 legacy 时才走兼容旧版的 iptables 脚本。详细配置见 [原生 nftables 指南](README-nftables.md)。
+- 手动运行请解压完整仓库：`sudo bash cloudflare-ssh.sh --backend` 查看后端，`sudo bash cloudflare-ssh.sh apply` 明确应用。检查用 `sudo bash ssh-whitelist-check.sh [--ip IP]`。工具箱菜单会自动下载对应的配套文件。
+- Fail2Ban 扩展仍依赖 legacy ipset；在 nft 系统上单独运行会停止，菜单“全部执行”会跳过这一项，不会为了兼容而切换任何后端。
 - 如果 SSH 白名单看起来未生效，可运行菜单 8 检查端口、链挂接、同端口提前放行规则和 ipset 归属；当前已建立的 SSH 连接会被已建立连接规则继续放行，请用新连接验证。
 
 ### 检测 SSH 后量子支持

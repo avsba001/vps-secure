@@ -532,6 +532,8 @@ check_apt_gssapi_transition () {
     return 1
   fi
   while IFS= read -r line; do
+    # OpenSSH writes CRLF on stderr, even on Linux.
+    line=${line%$'\r'}
     if [[ $line =~ $included_re ]]; then files["${BASH_REMATCH[1]}"]=1; fi
   done <<< "$trace"
   for config in "${!files[@]}"; do

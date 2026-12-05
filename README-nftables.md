@@ -46,6 +46,26 @@
 - 其他参数：`--rollback-seconds`，`--no-mss`，`--ipv4-only`；重新启用后两者可分别指定环境变量 `ENABLE_MSS=1`、`ENABLE_IPV6=1` 再执行 `apply`。手工 MTU 用 `PMTU_MTU` 或 `PMTU_IPV4_MTU`/`PMTU_IPV6_MTU`。例如 `sudo env PMTU_MTU=1480 sh cloudflare-ssh-nft.sh apply ...`。
 - HTTP(S) 数据下载可通过 `--proxy socks5h://主机:端口` 使用 **VPS 自己可以访问的代理**，确认后定时刷新也使用该配置；空字符串可清除。`ping` 的 ICMP MTU 探测不走 SOCKS；不能直接探测时用手工 MTU。Windows 上的 `127.0.0.1:22222` 不会自动变成 VPS 上的代理。
 
+## 从 iptables 迁移到原生 nftables
+
+普通 `apply` 不改变系统的 `iptables` alternatives。显式迁移也不重指向系统命令；它把宿主机入站过滤从旧 iptables 规则交给原生 `nft`，同时保留 Docker 等不在 INPUT 的规则。
+
+```sh
+# 只预览、检查旧规则批次，不改规则或服务；22 换成实际 SSH 端口
+sudo bash cloudflare-ssh.sh migrate-nft --ssh-port 22 --cn-mode none
+
+# 核对云控制台和白名单入口后，从终端执行并输入 MIGRATE-NFT
+sudo bash cloudflare-ssh.sh migrate-nft --ssh-port 22 --cn-mode none --execute
+```
+
+迁移分别检查可用的 `iptables-legacy` 与 `iptables-nft` 前端及其 IPv6 版本。执行前备份完整的运行规则、相关持久化文件、可用的 `ipset` 集合、nft 规则和旧服务状态到 `/var/lib/fwguard-nft/migration-*/backup.json`，并校验旧规则清理和恢复批次。然后先启用原生规则，再暂停旧版 fwguard 定时器，撤下旧 `filter/INPUT` 规则与旧 MSS 挂接，并清理 `/etc/iptables/rules.v4` / `rules.v6` 的对应范围。保留 `FORWARD`、NAT、独立规则链及地址集合；旧自定义链可能仍存在，但不再由旧 `INPUT` 引用。
+
+手动规则默认只放在备份里。预览里确实存在的简单源网段 TCP 放行，可以逐条加 `--keep-tcp CIDR@端口`；不允许通过此参数给 SSH 绕过白名单。其他复杂规则只列出，不自动转换。若识别到其他原生入站基础链，或 UFW、firewalld、Fail2Ban、1Panel 等可能重写入站规则的服务，工具会停止，由管理员先安排共存或迁移。旧 IPv6 入站规则存在时必须同时迁移 IPv6。
+
+保持现有 SSH 会话打开，从白名单来源新建另一条连接验证。确认后运行 `sudo /usr/local/sbin/fwguard-nft confirm`。未确认自动回滚；要立即恢复可执行 `sudo /usr/local/sbin/fwguard-nft rollback`。回滚先恢复旧规则，再撤下新表。如果第三方在迁移期间并发修改了同一批旧规则，脚本会保留 nft 防护并报错，需通过控制台核对备份。
+
+迁移测试：`python3 tests/test_fwguard_migration.py`；Linux 内核隔离验证：`sudo bash tests/check-migration-netns.sh`（需要 iptables 工具和 `unshare`）。
+
 ## 当前验证边界
 
 17 项 Python 测试已通过。Debian 13 实机已验证内核规则、IPv4/IPv6 流量、定时回滚和宿主机 SSH 拦截/恢复。尚未在 Debian 12 实机、白名单内的真实外网出口、重启及长期数据刷新场景完成验收。

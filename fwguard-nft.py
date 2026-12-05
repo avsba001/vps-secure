@@ -360,8 +360,14 @@ def render(slot):
     if not c['ipv6']:
         parts += ['    meta nfproto ipv6 return']
     parts += ['    ct state established,related counter accept', '    iifname "lo" counter accept',
-              f'    tcp dport {c["port"]} counter jump ssh_guard', '    tcp dport 443 counter accept',
-              '    meta l4proto tcp ip saddr @cn4 counter drop']
+              f'    tcp dport {c["port"]} counter jump ssh_guard', '    tcp dport 443 counter accept']
+    for rule in slot.get('kept_tcp', []):
+        cidr = ipaddress.ip_network(rule['cidr'])
+        port = bounded(rule['port'], 1, 65535, '保留规则端口')
+        if cidr.version == 6 and not c['ipv6']:
+            continue
+        parts += [f'    {"ip" if cidr.version == 4 else "ip6"} saddr {cidr} tcp dport {port} counter accept']
+    parts += ['    meta l4proto tcp ip saddr @cn4 counter drop']
     if c['ipv6']:
         parts += ['    meta l4proto tcp ip6 saddr @cn6 counter drop']
     parts += ['    meta l4proto tcp counter accept', '    meta l4proto icmp ip saddr @cn4 counter drop',
@@ -518,6 +524,8 @@ def install_units():
 
 
 def rollback_pending(s):
+    if s['pending'] and s['pending'].get('migration'):
+        restore_migration(s['pending']['migration'])
     good = s['good']
     observed = replace(good)
     if good:
@@ -533,6 +541,7 @@ def check_apply(a, s):
     if s['good'] is None and current_table() is not None:
         raise Error(f'发现未登记的 inet {TABLE} 表；拒绝覆盖，请先核对归属。')
     preflight(a.allow_existing_input)
+    check_old_ownership()
 
 
 def apply(a):
@@ -545,7 +554,8 @@ def apply(a):
     # Network work must not hold the repair / rollback lock.
     sets, asns = get_lists(c)
     mss = mss_values(c, prior.get('mss', {}))
-    candidate = {'config': c, 'sets': sets, 'asns': asns, 'mss': mss, 'digest': None}
+    candidate = {'config': c, 'sets': sets, 'asns': asns, 'mss': mss,
+                 'kept_tcp': prior.get('kept_tcp', []), 'digest': None}
     with locked(create=not a.check_only):
         s = state()
         if s != initial:
@@ -559,11 +569,13 @@ def apply(a):
         commit_apply(s, candidate)
 
 
-def commit_apply(s, candidate):
+def commit_apply(s, candidate, migration=None):
     c, mss = candidate['config'], candidate['mss']
     install_units()
     token = secrets.token_hex(8)
     p = {'token': token, 'boot': boot_id(), 'deadline': time.monotonic() + c['rollback'], 'candidate': candidate}
+    if migration:
+        p.update(migration=migration, migration_ready=False)
     s['pending'] = p
     save(s)
     try:
@@ -590,10 +602,14 @@ def confirm(s):
     if expired(p):
         rollback_pending(s)
         raise Error('确认窗口已过期。')
+    if p.get('migration') and not p.get('migration_ready'):
+        raise Error('旧规则清理尚未完成，不允许确认迁移。')
     candidate = p['candidate']
     if not candidate['digest'] or digest(current_table()) != candidate['digest']:
         raise Error('候选表与应用时不一致；不允许确认，请检查或回滚。')
     s.update(previous=s['good'], good=candidate, pending=None)
+    if p.get('migration'):
+        s['migration_backup'] = p['migration']
     save(s)
     say('已确认；此版本将用于重启加载和每分钟自动修复。')
 
@@ -663,6 +679,9 @@ def rollback(s):
     if not s['good']:
         raise Error('没有可回滚的已确认规则。')
     previous = s['previous']
+    if previous is None and s.get('migration_backup'):
+        restore_migration(s['migration_backup'])
+        del s['migration_backup']
     got = replace(previous)
     if previous:
         previous['digest'] = got
@@ -672,6 +691,10 @@ def rollback(s):
 
 
 def uninstall(s):
+    if s['pending'] and s['pending'].get('migration'):
+        raise Error('迁移待确认，请先完成 rollback 或 confirm，再卸载。')
+    if s['good'] and s.get('migration_backup'):
+        raise Error('存在已确认的旧规则迁移；请先从控制台使用 rollback 恢复旧防火墙，再卸载。')
     exists = (STATE_DIR / 'state.json').is_file()
     if not exists and current_table() is not None:
         raise Error('没有归属记录，拒绝删除现有同名表。')
@@ -732,20 +755,338 @@ def diagnose(a, s):
                 say(cmd('nft', '-a', 'list', 'chain', 'inet', TABLE, name).stdout.strip())
 
 
+# Legacy cutover helpers. Only filter/INPUT and the old fwguard MSS hook are owned.
+OLD_TIMERS = ('fwguard-firewall-repair.timer', 'fwguard-ipset-refresh.timer')
+OLD_WORKERS = ('fwguard-firewall-repair.service', 'fwguard-ipset-refresh.service')
+OLD_FILES = (Path('/etc/fwguard-ipset/config'), Path('/etc/fwguard-ipset/pmtu-mss.conf'),
+             Path('/etc/iptables/ipsets'), Path('/etc/iptables/ipsets.rules'),
+             Path('/etc/systemd/system/netfilter-persistent.service.d/fwguard-ipset.conf'))
+
+
+def old_rule_scope(text):
+    table = None
+    policy, rules, mss = 'ACCEPT', [], []
+    post_index = 0
+    for line in text.splitlines():
+        if line.startswith('*'):
+            table = line[1:]
+        elif line == 'COMMIT':
+            table = None
+        elif table == 'filter' and line.startswith(':INPUT '):
+            policy = line.split()[1]
+            if policy not in ('ACCEPT', 'DROP'):
+                raise Error('旧 INPUT 策略无法识别。')
+        elif table == 'filter' and line.startswith('-A INPUT '):
+            rules.append(line)
+        elif table == 'mangle' and line.startswith('-A POSTROUTING '):
+            post_index += 1
+            if re.search(r'(?:^| )-(?:j|g) VPSC_MSS(?: |$)', line):
+                mss.append([post_index, line])
+    return {'policy': policy, 'rules': rules, 'mss': mss}
+
+
+def has_old_scope(scope):
+    return bool(scope['rules'] or scope['mss'] or scope['policy'] != 'ACCEPT')
+
+
+def old_batch(scope, restore):
+    lines = []
+    if scope['rules'] or scope['policy'] != 'ACCEPT':
+        lines.extend(['*filter', '-F INPUT', '-P INPUT ' + (scope['policy'] if restore else 'ACCEPT')])
+        if restore:
+            lines.extend(scope['rules'])
+        lines.append('COMMIT')
+    if scope['mss']:
+        lines.append('*mangle')
+        if restore:
+            lines.extend(f'-I POSTROUTING {i} ' + line.removeprefix('-A POSTROUTING ') for i, line in scope['mss'])
+        else:
+            lines.extend(line.replace('-A ', '-D ', 1) for _, line in scope['mss'])
+        lines.append('COMMIT')
+    return '\n'.join(lines) + '\n' if lines else ''
+
+
+def clean_persisted(text):
+    table = None
+    out = []
+    for line in text.splitlines(keepends=True):
+        if line.startswith('*'):
+            table = line.strip()[1:]
+        elif line.strip() == 'COMMIT':
+            table = None
+        elif table == 'filter' and line.startswith(':INPUT '):
+            line = ':INPUT ACCEPT [0:0]\n'
+        elif table == 'filter' and line.startswith('-A INPUT '):
+            continue
+        elif table == 'mangle' and line.startswith('-A POSTROUTING ') and re.search(r'(?:^| )-(?:j|g) VPSC_MSS(?:\s|$)', line):
+            continue
+        out.append(line)
+    return ''.join(out)
+
+
+def old_frontends():
+    for version, base in ((4, 'iptables'), (6, 'ip6tables')):
+        for suffix in ('legacy', 'nft'):
+            save_cmd, restore_cmd = (f'{base}-{suffix}-{name}' for name in ('save', 'restore'))
+            if not shutil.which(save_cmd):
+                if suffix == 'legacy':
+                    proc = Path('/proc/net') / ('ip_tables_names' if version == 4 else 'ip6_tables_names')
+                    if proc.exists() and proc.read_text().strip():
+                        raise Error(f'内核存在 legacy 表，但缺少 {save_cmd}；不能安全迁移。')
+                continue
+            # Not selecting the frontend through alternatives is intentional.
+            raw = cmd(save_cmd).stdout
+            scope = old_rule_scope(raw)
+            if has_old_scope(scope) and not shutil.which(restore_cmd):
+                raise Error(f'缺少 {restore_cmd}；不能预检和恢复。')
+            yield {'version': version, 'flavor': suffix, 'save': save_cmd, 'restore': restore_cmd, 'raw': raw, 'scope': scope}
+
+
+def system_status(unit):
+    return {action: cmd('systemctl', action, unit, check=False).stdout.strip() for action in ('is-enabled', 'is-active')}
+
+
+def legacy_file(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise Error(f'拒绝自动修改或备份非普通文件：{path}')
+    return {'path': str(path), 'text': path.read_text(encoding='utf-8') if path.exists() else None,
+            'mode': path.stat().st_mode & 0o777 if path.exists() else 0o600}
+
+
+def migration_inventory():
+    snapshots = list(old_frontends())
+    nft_before = nft_json('list', 'ruleset')
+    if any(x.get('chain', {}).get('hook') == 'input' and
+           not (x['chain'].get('family') in ('ip', 'ip6') and x['chain'].get('table') == 'filter' and
+                x['chain'].get('name') == 'INPUT' and any(r['flavor'] == 'nft' and
+                    r['version'] == (4 if x['chain']['family'] == 'ip' else 6) and '*filter\n' in r['raw'] for r in snapshots))
+           for x in nft_before):
+        raise Error('发现其他原生 nft 入站链，或无法确认归属的兼容链。请先由控制台解决共存关系。')
+    for unit in ('ufw.service', 'firewalld.service', 'fail2ban.service', '1panel.service'):
+        status = system_status(unit)
+        if status['is-active'] in ('active', 'activating', 'reloading') or status['is-enabled'] in ('enabled', 'enabled-runtime'):
+            raise Error(f'{unit} 可能改写入站规则；本工具不接管这个服务，请先人工规划。')
+    units = {unit: system_status(unit) for unit in (*OLD_TIMERS, *OLD_WORKERS)}
+    for unit, status in units.items():
+        if status['is-enabled'] not in ('', 'not-found', 'disabled', 'enabled', 'enabled-runtime', 'static', 'masked', 'masked-runtime') or status['is-active'] not in ('', 'active', 'inactive', 'failed'):
+            raise Error(f'旧单元状态不支持或仍在变化：{unit} {status}。')
+    persisted = [legacy_file(Path(f'/etc/iptables/rules.v{v}')) for v in (4, 6)]
+    aux = [legacy_file(path) for path in (*OLD_FILES, *(UNIT_DIR / u for u in (*OLD_TIMERS, *OLD_WORKERS, 'fwguard-ipset-restore.service')))]
+    if not shutil.which('ipset') and any('--match-set' in r['raw'] for r in snapshots):
+        raise Error('旧规则引用 ipset，但无法备份地址集合。')
+    sets = cmd('ipset', 'save').stdout if shutil.which('ipset') else None
+    return {'snapshots': snapshots, 'persisted': persisted, 'aux': aux, 'units': units, 'ipset': sets, 'nft': nft_before}
+
+
+def migration_sources(s):
+    return [r for r in s['snapshots'] if has_old_scope(r['scope'])]
+
+
+def keep_tcp(values, config, inventory):
+    import shlex
+    approved = set()
+    for row in migration_sources(inventory):
+        for rule in row['scope']['rules']:
+            parts = shlex.split(rule.removeprefix('-A INPUT '))
+            if len(parts) % 2:
+                continue
+            spec = dict(zip(parts[::2], parts[1::2]))
+            if (len(spec) * 2 != len(parts) or set(spec) - {'-p', '-m', '-s', '--dport', '-j'} or
+                    spec.get('-p') != 'tcp' or spec.get('-m', 'tcp') != 'tcp' or spec.get('-j') != 'ACCEPT' or
+                    not re.fullmatch(r'[0-9]{1,5}', spec.get('--dport', ''))):
+                continue
+            family = row['version']
+            net = ipaddress.ip_network(spec.get('-s', '0.0.0.0/0' if family == 4 else '::/0'))
+            approved.add((str(net), int(spec['--dport'])))
+    result = set()
+    for value in values:
+        cidr, sep, port = value.rpartition('@')
+        if not sep:
+            raise Error('--keep-tcp 格式应为 CIDR@端口。')
+        n = ipaddress.ip_network(cidr)
+        p = bounded(port, 1, 65535, '保留规则端口')
+        if (str(n), p) not in approved or (n.version == 6 and not config['ipv6']):
+            raise Error(f'{value} 不对应可安全保留的旧 INPUT 简单 TCP ACCEPT 规则。')
+        if p == config['port']:
+            raise Error('不能保留会绕过 SSH 白名单的放行规则。')
+        result.add((str(n), p))
+    return [{'cidr': net, 'port': port} for net, port in sorted(result)]
+
+
+def migration_preview(inv, cfg, retained):
+    active = migration_sources(inv)
+    if not active and not any(r['text'] and has_old_scope(old_rule_scope(r['text'])) for r in inv['persisted']) and not any(
+            x['is-enabled'] in ('enabled', 'enabled-runtime') or x['is-active'] == 'active' for x in inv['units'].values()):
+        raise Error('未发现要迁移的旧入站规则或旧任务；可使用普通 apply。')
+    if not cfg['ipv6'] and (any(r['version'] == 6 for r in active) or any(
+            r['path'].endswith('v6') and r['text'] and has_old_scope(old_rule_scope(r['text'])) for r in inv['persisted'])):
+        raise Error('旧版有 IPv6 入站规则；必须启用 IPv6 迁移，不能先清 IPv6 再跳过保护。')
+    for row in active:
+        q = row['scope']
+        say(f"{row['restore']}: INPUT 策略 {q['policy']} → ACCEPT（由新 nft 表过滤）；撤下以下 INPUT / MSS 规则：")
+        for line in q['rules'] + [m[1] for m in q['mss']]:
+            say('  ' + line)
+    for row in inv['persisted']:
+        if row['text'] and has_old_scope(old_rule_scope(row['text'])):
+            say('将清理持久化文件中的同类规则：' + row['path'])
+            old = old_rule_scope(row['text'])
+            for line in old['rules'] + [m[1] for m in old['mss']]:
+                say('  ' + line)
+    say('原生 nft 保留的手动规则：' + (str(retained) if retained else '无'))
+    say('不切换系统 alternatives；不删除 FORWARD、NAT、其他独立链或 ipset 集合。')
+
+
+def snapshot_fingerprint(inv):
+    return ([(r['save'], r['scope']) for r in inv['snapshots']], inv['persisted'],
+            {k: (v['is-enabled'], v['is-active'] == 'active' if k in OLD_TIMERS else False) for k, v in inv['units'].items()})
+
+
+def migration_backup(inv):
+    root = STATE_DIR / ('migration-' + secrets.token_hex(10))
+    root.mkdir(mode=0o700)
+    atomic(root / 'backup.json', json.dumps(inv, ensure_ascii=False, indent=2) + '\n')
+    say('已保存旧规则、持久化配置和服务状态：' + str(root / 'backup.json'))
+    return root.name
+
+
+def legacy_batch(row, action, test=False):
+    text = old_batch(row['scope'], action == 'restore')
+    if text:
+        cmd(row['restore'], '--wait', '5', '--noflush', *(['--test'] if test else []), data=text)
+
+
+def quiesce_legacy(inv):
+    for unit in OLD_TIMERS:
+        st = inv['units'][unit]
+        if st['is-active'] == 'active' or st['is-enabled'] in ('enabled', 'enabled-runtime'):
+            cmd('systemctl', 'stop', unit)
+        if st['is-enabled'] in ('enabled', 'enabled-runtime'):
+            cmd('systemctl', 'disable', *(['--runtime'] if st['is-enabled'] == 'enabled-runtime' else []), unit)
+    for unit in OLD_WORKERS:
+        if system_status(unit)['is-active'] not in ('', 'inactive', 'failed'):
+            cmd('systemctl', 'stop', unit)
+
+
+def persist_old_scope(inv, restore):
+    for row in inv['persisted']:
+        old = row['text']
+        if old is None or not has_old_scope(old_rule_scope(old)):
+            continue
+        path = Path(row['path'])
+        if path.is_symlink():
+            raise Error(f'持久化路径已变成链接：{path}')
+        after = clean_persisted(old)
+        current = path.read_text(encoding='utf-8') if path.is_file() else None
+        want, expected = (old, after) if restore else (after, old)
+        if current == want:
+            continue
+        if current != expected:
+            raise Error(f'持久化配置已被外部修改：{path}；保留该文件，需人工处理。')
+        atomic(path, want, row['mode'])
+
+
+def restore_migration(name):
+    if not re.fullmatch(r'migration-[0-9a-f]{20}', name):
+        raise Error('迁移备份标识无效。')
+    inv = json.loads((STATE_DIR / name / 'backup.json').read_text(encoding='utf-8'))
+    # Restore only the scoped legacy changes. Avoid restoring an entire ruleset over Docker/NAT.
+    for row in migration_sources(inv):
+        live = old_rule_scope(cmd(row['save']).stdout)
+        orig = row['scope']
+        if live == orig:
+            continue
+        # iptables-restore commits each table separately, so a partial write is possible.
+        same_filter = (live['policy'], live['rules']) == (orig['policy'], orig['rules'])
+        same_mss = live['mss'] == orig['mss']
+        if (not same_filter and (live['policy'] != 'ACCEPT' or live['rules'])) or (not same_mss and live['mss']):
+            raise Error('旧入站规则在迁移期间被外部修改；未强制覆盖。请从控制台核对迁移备份。')
+        undo = dict(row, scope={'policy': 'ACCEPT' if same_filter else orig['policy'],
+                                'rules': [] if same_filter else orig['rules'], 'mss': [] if same_mss else orig['mss']})
+        legacy_batch(undo, 'restore', test=True)
+        legacy_batch(undo, 'restore')
+        if old_rule_scope(cmd(row['save']).stdout) != orig:
+            raise Error('旧入站规则未恢复到备份状态；保留 nft 防护并停止回滚。')
+    persist_old_scope(inv, restore=True)
+    for unit in OLD_TIMERS:
+        st = inv['units'][unit]
+        if st['is-enabled'] in ('enabled', 'enabled-runtime'):
+            cmd('systemctl', 'enable', *(['--runtime'] if st['is-enabled'] == 'enabled-runtime' else []), unit)
+        if st['is-active'] == 'active':
+            cmd('systemctl', 'start', unit)
+
+
+def migrate_nft(a):
+    with locked():
+        initial = state()
+        if initial['good'] or initial['pending'] or current_table() is not None:
+            raise Error('已存在原生 fwguard 或待确认操作，不能再次迁移。')
+        initial_inv = migration_inventory()
+    cfg = configure(a, {})
+    retained = keep_tcp(a.keep_tcp, cfg, initial_inv)
+    migration_preview(initial_inv, cfg, retained)
+    for row in migration_sources(initial_inv):
+        legacy_batch(row, 'clear', test=True)
+        legacy_batch(row, 'restore', test=True)
+    if not a.execute:
+        say('预览结束；没有删除或应用规则。实际迁移需加 --execute。')
+        return
+    if not sys.stdin.isatty() or input('已核对可用控制台和白名单入口后，输入 MIGRATE-NFT 继续：').strip() != 'MIGRATE-NFT':
+        raise Error('未确认迁移；没有删除规则。')
+    sets, asns = get_lists(cfg)
+    candidate = {'config': cfg, 'sets': sets, 'asns': asns, 'mss': mss_values(cfg, {}), 'kept_tcp': retained, 'digest': None}
+    with locked(create=True):
+        s = state()
+        inv = migration_inventory()
+        if s != initial or current_table() is not None or snapshot_fingerprint(inv) != snapshot_fingerprint(initial_inv):
+            raise Error('预览后规则或服务状态已变化，请重新预览。')
+        cmd('nft', '-c', '-f', '-', data=render(candidate))
+        backup = migration_backup(inv)
+        commit_apply(s, candidate, migration=backup)
+        try:
+            quiesce_legacy(inv)
+            for row in migration_sources(inv):
+                if old_rule_scope(cmd(row['save']).stdout) != row['scope']:
+                    raise Error('暂停旧服务后发现旧规则已变化，停止切换。')
+            for row in migration_sources(inv):
+                legacy_batch(row, 'clear')
+                if has_old_scope(old_rule_scope(cmd(row['save']).stdout)):
+                    raise Error('仍有旧入站规则或 MSS 挂接，不能确认迁移。')
+            persist_old_scope(inv, restore=False)
+            s['pending']['migration_ready'] = True
+            save(s)
+            say('已撤下旧入站规则。请从白名单来源新建 SSH 连接验证，再确认；超时将恢复旧规则。')
+        except Exception:
+            rollback_pending(s)
+            raise
+
+
+def check_old_ownership():
+    if any(has_old_scope(r['scope']) for r in old_frontends()):
+        raise Error('仍有 iptables 入站策略；先预览 cloudflare-ssh.sh migrate-nft，再决定是否迁移。')
+    for path in (Path('/etc/iptables/rules.v4'), Path('/etc/iptables/rules.v6')):
+        if path.is_file() and has_old_scope(old_rule_scope(path.read_text(encoding='utf-8'))):
+            raise Error('检测到旧 iptables 持久化入站策略；请先评估 migrate-nft。')
+
+
+
 def arguments(argv):
     p = argparse.ArgumentParser(description='原生 nftables 防火墙（不带命令只显示帮助）')
     p.add_argument('--version', action='version', version=VERSION)
     sub = p.add_subparsers(dest='action')
     a = sub.add_parser('apply', help='下载和预检后，暂时应用，等待 confirm')
-    a.add_argument('--ssh-port', help='实际 SSH 服务端口，非交互首次应用必填')
-    a.add_argument('--cn-mode', choices=['none', 'all', 'province'])
-    a.add_argument('--provinces', help='省份名称、拼音或代码，空格分隔')
-    a.add_argument('--ipv4-only', action='store_true', help='不接管 IPv6')
-    a.add_argument('--no-mss', action='store_true', help='不设置固定 MSS')
-    a.add_argument('--proxy', help='VPS 自身可用的 SOCKS5 代理；空字符串清除配置')
-    a.add_argument('--rollback-seconds')
+    m = sub.add_parser('migrate-nft', help='预览或执行旧 INPUT 迁移到原生 nft')
+    for parser in (a, m):
+        parser.add_argument('--ssh-port', help='实际 SSH 服务端口，非交互首次必填')
+        parser.add_argument('--cn-mode', choices=['none', 'all', 'province'])
+        parser.add_argument('--provinces', help='省份名称、拼音或代码，空格分隔')
+        parser.add_argument('--ipv4-only', action='store_true', help='不接管 IPv6')
+        parser.add_argument('--no-mss', action='store_true', help='不设置固定 MSS')
+        parser.add_argument('--proxy', help='VPS 自身可用的 SOCKS5 代理；空字符串清除配置')
+        parser.add_argument('--rollback-seconds')
     a.add_argument('--allow-existing-input', action='store_true', help='显式允许与其他入站链共存')
     a.add_argument('--check-only', action='store_true', help='下载、MTU 探测和 nft 预检，不改防火墙或服务')
+    m.add_argument('--execute', action='store_true', help='显式执行；仍需在终端确认，默认只预览')
+    m.add_argument('--keep-tcp', action='append', default=[], metavar='CIDR@PORT', help='逐条保留已存在的简单 TCP 放行规则（不包含 SSH）')
     d = sub.add_parser('diagnose', aliases=['diag'], help='查看规则、监听和冲突，支持 --ip')
     d.add_argument('--ip')
     d.add_argument('--sample-limit', default=0, type=lambda v: bounded(v, 0, 9999, '样例数量'))
@@ -767,13 +1108,16 @@ def main(argv=None):
     if os.geteuid() != 0:
         raise Error('此操作需要 root。')
     needed = ['nft', 'systemctl']
-    if a.action in ('apply', 'refresh'):
+    if a.action in ('apply', 'refresh') or a.action == 'migrate-nft' and a.execute:
         needed.append('curl')
-    if a.action == 'apply':
+    if a.action == 'apply' or a.action == 'migrate-nft' and a.execute:
         needed.append('systemd-run')
     missing = [n for n in needed if not shutil.which(n)]
     if missing:
         raise Error('缺少命令：' + ', '.join(missing) + '。请先按说明手动安装依赖。')
+    if a.action == 'migrate-nft':
+        migrate_nft(a)
+        return 0
     if a.action == 'apply':
         apply(a)
         return 0

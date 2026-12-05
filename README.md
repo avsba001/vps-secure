@@ -12,7 +12,7 @@ VPS 安全与网络优化一键工具。`vps-secure.sh` 是主入口脚本，提
 | 4 | `xanmod.sh` | 复用 `avsba001/kernel-build` 的统一安装器，按 CPU 配置选择并安装 XanMod Cloud 精简内核。 |
 | 6 | `cloudflare-ssh.sh` | Unified Cloudflare SSH firewall, China ICMP filtering, and IPv4/IPv6 MSS management with shared MTU detection, persistence, and rollback. |
 | 7 | Merged into step 6 | `pmtu-mss.sh` remains as a compatibility wrapper to the unified firewall script. |
-| 8 | `ssh-whitelist-check.sh` | 检查当前生效的 SSH 白名单链和 ipset 集合，显示 Cloudflare ASN、中国全量或中国省份等 IP 段归属；发现 nft 后端时可选择切换到 iptables-legacy。 |
+| 8 | `ssh-whitelist-check.sh` | 按当前防火墙分流，检查生效的 SSH 白名单，不切换后端。 |
 | 9 | 全部配置脚本 | 按顺序执行配置类功能。 |
 | 10 | 主脚本内置 | 从最近备份撤销已支持的修改。 |
 | 11 | 主脚本内置 | 卸载本项目创建的配置、服务、辅助脚本和防火墙规则，但保留已安装依赖软件包。 |
@@ -43,7 +43,7 @@ bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/avsba001/
 - `cloudflare-ssh.sh` 自带回滚保护。应用后请按脚本提示确认 SSH 和网络正常，再执行确认命令保留规则。
 - The unified script applies and persists Cloudflare firewall and MSS rules together. If MTU is omitted, it probes IPv4 and IPv6 China-route targets separately; `PMTU_MTU`, `PMTU_IPV4_MTU`, and `PMTU_IPV6_MTU` override detection. `PMTU_FALLBACK_MTU` defaults to 1480 and is reported when probing fails. A systemd repair timer reapplies the hooks about 75 seconds after boot and every minute, covering firewall reloads by 1Panel.
 - 中国 IP ICMP 屏蔽已合并到 `cloudflare-ssh.sh`，不再提供独立 `cn-ipset.sh`。
-- 防火墙和白名单检查会自动选用当前后端，不会切换 alternatives 或停用 nftables。原生 nftables、活动的 nft 入站链或 iptables 的 `nf_tables` 后端都走 **原生 nft**；仅确认 legacy 时才走兼容旧版的 iptables 脚本。详细配置见 [原生 nftables 指南](README-nftables.md)。
+- 防火墙和白名单检查会自动选用当前后端，不会切换 alternatives 或停用 nftables。原生 nftables 使用原生脚本；已有 `iptables-nft` 兼容规则或纯 `iptables-legacy` 使用 iptables 脚本。不执行跨后端迁移，不再安装每分钟修复定时器。详细配置见 [原生 nftables 指南](README-nftables.md)。
 - 手动运行请解压完整仓库：`sudo bash cloudflare-ssh.sh --backend` 查看后端，`sudo bash cloudflare-ssh.sh apply` 明确应用。检查用 `sudo bash ssh-whitelist-check.sh [--ip IP]`。工具箱菜单会自动下载对应的配套文件。
 - Fail2Ban 扩展仍依赖 legacy ipset；在 nft 系统上单独运行会停止，菜单“全部执行”会跳过这一项，不会为了兼容而切换任何后端。
 - 如果 SSH 白名单看起来未生效，可运行菜单 8 检查端口、链挂接、同端口提前放行规则和 ipset 归属；当前已建立的 SSH 连接会被已建立连接规则继续放行，请用新连接验证。

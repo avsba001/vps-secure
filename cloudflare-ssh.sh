@@ -5,14 +5,12 @@ base=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$base/firewall-backend.sh"
 case "${1:-}" in
   -h|--help|help|'')
-    echo '用法：sudo bash cloudflare-ssh.sh --backend | apply | migrate-nft | diagnose | confirm | rollback | refresh | repair | uninstall'
-    echo '旧 iptables 迁移：migrate-nft 默认只预览；加 --execute 并在终端确认后才迁移。'
-    echo '自动使用当前后端：nftables → 原生 nft；iptables-legacy → iptables。不切换系统后端。'
+    echo '用法：sudo bash cloudflare-ssh.sh --backend | apply | diagnose | confirm | rollback | refresh | repair | uninstall'
+    echo '自动使用当前后端：原生 nftables → nft；iptables-legacy / 现有 iptables-nft → iptables。不切换系统后端。'
     echo 'nft 专用参数：bash cloudflare-ssh-nft.sh apply --help'
     exit 0 ;;
   --backend) fwguard_backend; exit $? ;;
-  migrate-nft)
-    exec bash "$base/cloudflare-ssh-nft.sh" "$@" ;;
+  migrate-nft|migration-status) echo "此版本不提供跨后端迁移；未修改规则。" >&2; exit 2 ;;
 esac
 backend=$(fwguard_backend)
 echo "当前防火墙后端：$backend" >&2

@@ -353,10 +353,6 @@ print_set_report() {
 
 need_cmd ipset
 need_cmd iptables
-if [[ "$(iptables -V)" == *nf_tables* ]]; then
-  echo "此检查文件仅支持 legacy，请使用 ssh-whitelist-check.sh 自动选择。" >&2
-  exit 1
-fi
 if [[ "$ENABLE_IPV6" == "1" ]]; then
   need_cmd ip6tables
 fi
@@ -376,7 +372,7 @@ case "$1" in
 用法：$0 [--sample-limit N] [--ip 1.2.3.4]
 
 读取当前 fwguard SSH 白名单链和 ipset 集合，输出各 IP 段归属、条目数和样例前缀。
-仅查询 iptables-legacy；不会切换系统后端。
+查询当前 iptables 后端（legacy 或 nf_tables 兼容层）；不会切换系统后端。
 EOF
     exit 0
     ;;

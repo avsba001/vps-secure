@@ -38,7 +38,9 @@ fwguard_backend() {
       ;;
     *legacy*|iptables\ v1.[0-7].*) legacy=1 ;;
   esac
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nftables.service 2>/dev/null; then
+  if grep -Eq '^table inet firewalld([[:space:]]|$)' <<< "$chains"; then
+    printf '%s\n' firewalld
+  elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nftables.service 2>/dev/null; then
     printf '%s\n' nft
   elif awk '/^table (inet|ip|ip6) /{ip=1; next} /^table /{ip=0} ip && /hook input([[:space:]]|;)/{found=1} END{exit !found}' <<< "$chains"; then
     printf '%s\n' nft

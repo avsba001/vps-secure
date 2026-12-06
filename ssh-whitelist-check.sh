@@ -6,7 +6,7 @@ source "$base/firewall-backend.sh"
 args=()
 while (( $# > 0 )); do
   case "$1" in
-    -h|--help|help) echo '用法：sudo bash ssh-whitelist-check.sh [--ip IP] [-n|--sample-limit 数量]'; exit 0 ;;
+    -h|--help|help) echo '用法：bash ssh-whitelist-check.sh [--ip IP] [-n|--sample-limit 数量]'; exit 0 ;;
     --ip|-n|--sample-limit)
       [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || { echo "$1 缺少参数" >&2; exit 2; }
       if [[ "$1" == -n || "$1" == --sample-limit ]]; then
@@ -21,7 +21,7 @@ while (( $# > 0 )); do
 done
 backend=$(fwguard_backend)
 echo "当前防火墙后端：$backend（仅检查）" >&2
-if [[ "$backend" == nft ]]; then
-  exec bash "$base/cloudflare-ssh-nft.sh" diagnose "${args[@]}"
+if [[ "$backend" == nft || "$backend" == firewalld ]]; then
+  exec bash "$base/cloudflare-ssh-firewalld.sh" diagnose "${args[@]}"
 fi
 exec bash "$base/ssh-whitelist-check-iptables.sh" "${args[@]}"

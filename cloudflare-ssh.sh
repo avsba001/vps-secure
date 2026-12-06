@@ -710,54 +710,6 @@ load_ipsets() {
   fi
 }
 
-ensure_1panel_guard_hooks() {
-  local table_cmd="$1"
-  local chain="$2"
-  local protocol="$3"
-  local port="${4:-}"
-  local panel_chain line has_accept accept_position rule_number
-  local hook_spec=("-p" "$protocol")
-  local match_pattern="-p $protocol"
-
-  if [[ -n "$port" ]]; then
-    hook_spec+=(--dport "$port")
-    match_pattern+=".*--dport $port"
-  fi
-
-  while IFS= read -r panel_chain; do
-    [[ -n "$panel_chain" ]] || continue
-    has_accept=0
-    while IFS= read -r line; do
-      if [[ "$line" =~ $match_pattern.*-j[[:space:]]ACCEPT ]]; then
-        has_accept=1
-        break
-      fi
-    done < <("$table_cmd" -S "$panel_chain" 2>/dev/null || true)
-    [[ "$has_accept" == "1" ]] || continue
-
-    while "$table_cmd" -C "$panel_chain" "${hook_spec[@]}" -j "$chain" >/dev/null 2>&1; do
-      run "$table_cmd" -D "$panel_chain" "${hook_spec[@]}" -j "$chain"
-      [[ "$DRY_RUN" == "1" ]] && break
-    done
-
-    accept_position=0
-    rule_number=0
-    while IFS= read -r line; do
-      [[ "$line" == -A\ * ]] || continue
-      rule_number=$((rule_number + 1))
-      if [[ "$line" =~ $match_pattern.*-j[[:space:]]ACCEPT ]]; then
-        accept_position="$rule_number"
-        break
-      fi
-    done < <("$table_cmd" -S "$panel_chain" 2>/dev/null || true)
-    [[ "$accept_position" -gt 0 ]] || continue
-    run "$table_cmd" -I "$panel_chain" "$accept_position" "${hook_spec[@]}" -j "$chain"
-    echo "Hooked $chain before $protocol ACCEPT in 1Panel chain $panel_chain"
-  done < <("$table_cmd" -S 2>/dev/null \
-    | sed -n 's/^-N \(1PANEL_[^ ]*\)$/\1/p' \
-    | sort -u)
-}
-
 remove_1panel_guard_hooks() {
   local table_cmd="$1"
   local chain="$2"
@@ -1674,7 +1626,6 @@ main() {
       fi
       uninstall_rules
       ;;
-    -h|--help|help) usage ;;
     *)
       usage >&2
       exit 2

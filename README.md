@@ -10,8 +10,7 @@ VPS 安全与网络优化一键工具。`vps-secure.sh` 是主入口脚本，提
 | 2 | `cake.sh` | 配置 CAKE 队列管理，并创建 systemd 服务实现开机自动应用。 |
 | 3 | `fail2ban.sh` | 安装并配置 Fail2Ban 与 ipset，对 SSH 爆破进行更强拦截和持久化封禁；可选择启用 Cloudflare ASN ipset 白名单保护，避免误封 Cloudflare IP。 |
 | 4 | `xanmod.sh` | 复用 `avsba001/kernel-build` 的统一安装器，按 CPU 配置选择并安装 XanMod Cloud 精简内核。 |
-| 6 | `cloudflare-ssh.sh` | Unified Cloudflare SSH firewall, China ICMP filtering, and IPv4/IPv6 MSS management with shared MTU detection, persistence, and rollback. |
-| 7 | Merged into step 6 | `pmtu-mss.sh` remains as a compatibility wrapper to the unified firewall script. |
+| 6 | `cloudflare-ssh.sh` | 配置 Cloudflare SSH 防火墙、中国 IP ICMP 过滤和 IPv4/IPv6 MTU/MSS，支持持久化与回滚。 |
 | 8 | `ssh-whitelist-check.sh` | 按当前防火墙分流，检查生效的 SSH 白名单，不切换后端。 |
 | 9 | 全部配置脚本 | 按顺序执行配置类功能。 |
 | 10 | 主脚本内置 | 从最近备份撤销已支持的修改。 |
@@ -44,7 +43,7 @@ bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/avsba001/
 - The unified script applies and persists Cloudflare firewall and MSS rules together. If MTU is omitted, it probes IPv4 and IPv6 China-route targets separately; `PMTU_MTU`, `PMTU_IPV4_MTU`, and `PMTU_IPV6_MTU` override detection. `PMTU_FALLBACK_MTU` defaults to 1480 and is reported when probing fails. The daily list refresh and boot persistence remain available.
 - 中国 IP ICMP 屏蔽已合并到 `cloudflare-ssh.sh`，不再提供独立 `cn-ipset.sh`。
 - 防火墙和白名单检查统一使用系统当前的 iptables 命令，支持 `iptables-legacy` 和 `iptables-nft` 兼容模式。保留每日名单刷新和未确认自动回滚。
-- 手动运行请解压完整仓库：`sudo bash cloudflare-ssh.sh --backend` 查看后端，`sudo bash cloudflare-ssh.sh apply` 明确应用。检查用 `sudo bash ssh-whitelist-check.sh [--ip IP]`。工具箱菜单会自动下载对应的配套文件。
+- 手动运行时，进入仓库目录并使用 root。用 `iptables -V` 和 `ip6tables -V` 查看当前后端（`legacy` 或 `nf_tables`）；用 `bash cloudflare-ssh.sh apply` 应用规则；用 `bash ssh-whitelist-check.sh` 检查 SSH 白名单，可加 `--ip IP` 查询指定地址。工具箱菜单会自动下载对应脚本。
 - Fail2Ban 扩展仍依赖 legacy ipset；在 nft 系统上单独运行会停止，菜单“全部执行”会跳过这一项，不会为了兼容而切换任何后端。
 - 如果 SSH 白名单看起来未生效，可运行菜单 8 检查端口、链挂接、同端口提前放行规则和 ipset 归属；当前已建立的 SSH 连接会被已建立连接规则继续放行，请用新连接验证。
 
@@ -83,6 +82,18 @@ ssh -v -o ControlMaster=no -o ControlPath=none -p 22222 用户名@服务器地�
 ```
 
 查看 `kex: algorithm:` 确认密钥交换；查看 `kex: host key algorithm:` 和指纹确认主机身份。服务端把混合算法列在首位不保证每个客户端都会选择它。若启用了混合登录签名，还需要兼容客户端和已配置的相应用户公钥，单独验证用户公钥登录。确认新连接能正常登录后，再断开旧会话。
+
+## 开发测试
+
+`tests/` 不由主脚本下载或执行。以下命令从仓库根目录手动运行。
+
+### 防火墙后端保护
+
+```bash
+bash tests/test-iptables-only.sh
+```
+
+测试使用模拟的防火墙和 systemd 命令，不修改真实规则。
 
 ### XanMod 隔离回归测试
 

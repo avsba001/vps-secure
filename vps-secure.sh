@@ -50,9 +50,6 @@ backup_paths_for_step() {
     6)
       echo "/usr/local/sbin/fwguard-firewall /etc/fwguard-ipset/config /etc/fwguard-ipset/pmtu-mss.conf /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/iptables/ipsets /etc/iptables/ipsets.rules /etc/systemd/system/fwguard-ipset-restore.service /etc/systemd/system/fwguard-ipset-refresh.service /etc/systemd/system/fwguard-ipset-refresh.timer /etc/systemd/system/fwguard-firewall-repair.service /etc/systemd/system/fwguard-firewall-repair.timer /etc/systemd/system/netfilter-persistent.service.d/fwguard-ipset.conf"
       ;;
-    7)
-      echo "/usr/local/sbin/fwguard-firewall /etc/fwguard-ipset/config /etc/iptables/rules.v4 /etc/iptables/rules.v6 /etc/iptables/ipsets /etc/iptables/ipsets.rules /etc/systemd/system/fwguard-ipset-restore.service /etc/systemd/system/fwguard-ipset-refresh.service /etc/systemd/system/fwguard-ipset-refresh.timer /etc/systemd/system/fwguard-firewall-repair.service /etc/systemd/system/fwguard-firewall-repair.timer /etc/systemd/system/netfilter-persistent.service.d/fwguard-ipset.conf"
-      ;;
     *)
       echo ""
       ;;
@@ -129,35 +126,8 @@ restore_from_backup() {
       systemctl disable --now fwguard-ipset-refresh.timer >/dev/null 2>&1 || true
       systemctl disable --now fwguard-ipset-restore.service >/dev/null 2>&1 || true
       ;;
-    7)
-      if [ -x /usr/local/sbin/fwguard-firewall ]; then
-        /usr/local/sbin/fwguard-firewall rollback
-      else
-        systemctl disable --now fwguard-ipset-refresh.timer >/dev/null 2>&1 || true
-        systemctl disable --now fwguard-ipset-restore.service >/dev/null 2>&1 || true
-        [ -f "$dir/usr/local/sbin/fwguard-firewall" ] && mkdir -p /usr/local/sbin && cp -a "$dir/usr/local/sbin/fwguard-firewall" /usr/local/sbin/fwguard-firewall
-        [ -f "$dir/etc/fwguard-ipset/config" ] && mkdir -p /etc/fwguard-ipset && cp -a "$dir/etc/fwguard-ipset/config" /etc/fwguard-ipset/config
-        [ -f "$dir/etc/iptables/rules.v4" ] && mkdir -p /etc/iptables && cp -a "$dir/etc/iptables/rules.v4" /etc/iptables/rules.v4
-        [ -f "$dir/etc/iptables/rules.v6" ] && mkdir -p /etc/iptables && cp -a "$dir/etc/iptables/rules.v6" /etc/iptables/rules.v6
-        [ -f "$dir/etc/iptables/ipsets" ] && mkdir -p /etc/iptables && cp -a "$dir/etc/iptables/ipsets" /etc/iptables/ipsets
-        [ -f "$dir/etc/iptables/ipsets.rules" ] && mkdir -p /etc/iptables && cp -a "$dir/etc/iptables/ipsets.rules" /etc/iptables/ipsets.rules
-        [ -f "$dir/etc/systemd/system/fwguard-ipset-restore.service" ] && cp -a "$dir/etc/systemd/system/fwguard-ipset-restore.service" /etc/systemd/system/fwguard-ipset-restore.service
-        [ -f "$dir/etc/systemd/system/fwguard-ipset-refresh.service" ] && cp -a "$dir/etc/systemd/system/fwguard-ipset-refresh.service" /etc/systemd/system/fwguard-ipset-refresh.service
-        [ -f "$dir/etc/systemd/system/fwguard-ipset-refresh.timer" ] && cp -a "$dir/etc/systemd/system/fwguard-ipset-refresh.timer" /etc/systemd/system/fwguard-ipset-refresh.timer
-        [ -f "$dir/etc/systemd/system/fwguard-firewall-repair.service" ] && cp -a "$dir/etc/systemd/system/fwguard-firewall-repair.service" /etc/systemd/system/fwguard-firewall-repair.service
-        [ -f "$dir/etc/systemd/system/fwguard-firewall-repair.timer" ] && cp -a "$dir/etc/systemd/system/fwguard-firewall-repair.timer" /etc/systemd/system/fwguard-firewall-repair.timer
-        [ -f "$dir/etc/systemd/system/netfilter-persistent.service.d/fwguard-ipset.conf" ] && mkdir -p /etc/systemd/system/netfilter-persistent.service.d && cp -a "$dir/etc/systemd/system/netfilter-persistent.service.d/fwguard-ipset.conf" /etc/systemd/system/netfilter-persistent.service.d/fwguard-ipset.conf
-        systemctl daemon-reload
-        [ -f /etc/iptables/ipsets ] && ipset restore -exist < /etc/iptables/ipsets >/dev/null 2>&1 || true
-        [ -f /etc/iptables/rules.v4 ] && iptables-restore < /etc/iptables/rules.v4 >/dev/null 2>&1 || true
-        [ -f /etc/iptables/rules.v6 ] && ip6tables-restore < /etc/iptables/rules.v6 >/dev/null 2>&1 || true
-        [ -f /etc/systemd/system/fwguard-ipset-restore.service ] && systemctl enable --now fwguard-ipset-restore.service >/dev/null 2>&1 || true
-        [ -f /etc/systemd/system/fwguard-ipset-refresh.timer ] && systemctl enable --now fwguard-ipset-refresh.timer >/dev/null 2>&1 || true
-        [ -f /etc/systemd/system/fwguard-firewall-repair.timer ] && systemctl enable --now fwguard-firewall-repair.timer >/dev/null 2>&1 || true
-      fi
-      ;;
     *)
-      echo "[WARN] 当前仅支持回滚步骤 1/2/3/6/7"
+      echo "[WARN] 当前仅支持回滚步骤 1/2/3/6"
       return 1
       ;;
   esac
@@ -370,14 +340,14 @@ while true; do
   echo "2) CAKE 队列配置"
   echo "3) Fail2Ban 防爆破（非常严格）"
   echo "4) XanMod Cloud 精简内核安装"
-  echo "6) Cloudflare SSH 防火墙 + MTU/MSS（检测到旧版时可预览迁移）"
+  echo "6) Cloudflare SSH 防火墙 + MTU/MSS"
   echo "8) 检查当前 SSH 白名单 IP 段归属"
   echo "9) 全部执行"
   echo "10) 撤销修改（从最近备份恢复）"
   echo "11) 卸载脚本配置（保留依赖软件包）"
   echo "0) 退出"
   echo
-  read -rp "请选择要执行的操作 [0-11]: " choice
+  read -rp "请选择要执行的操作: " choice
 
   case "$choice" in
     1)
@@ -393,7 +363,7 @@ while true; do
       echo "[INFO] XanMod 安装不提供自动回滚，继续执行。"
       run_script_without_backup "xanmod.sh"
       ;;
-    6|7)
+    6)
       run_firewall apply || echo "防火墙未完成；请查看上方信息。"
       ;;
     8)

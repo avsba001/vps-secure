@@ -42,7 +42,9 @@ class FirewalldTests(unittest.TestCase):
             fw.assert_not_called()
             flat = [str(c) for c in run.call_args_list]
             self.assertTrue(any('--remove-port=9090/tcp' in c for c in flat))
-            self.assertTrue(any('--remove-service=ssh' in c for c in flat))
+            self.assertTrue(any('--remove-service-from-zone=ssh' in c for c in flat))
+            self.assertTrue(any('--remove-service-from-zone=dhcpv6-client' in c for c in flat))
+            self.assertFalse(any('--remove-service=' in c for c in flat))
             self.assertTrue(any('--set-target=DROP' in c for c in flat))
             self.assertTrue(any('--check-config' in c for c in flat))
 
@@ -52,7 +54,7 @@ class FirewalldTests(unittest.TestCase):
             f.apply_conf('public', CFG, LISTS, clean=False)
             flat = [str(c) for c in fw.call_args_list]
             self.assertTrue(any('--remove-service=ssh' in c for c in flat))
-            self.assertFalse(any('--remove-port=' in c or '--remove-service=https' in c for c in flat))
+            self.assertFalse(any('--remove-port=' in c or '--remove-service=https' in c or '--remove-service-from-zone=' in c for c in flat))
             self.assertTrue(any('--add-egress-zone=HOST' in c for c in flat))
             self.assertFalse(any('FORWARD' in c or '--add-masquerade' in c for c in flat))
 

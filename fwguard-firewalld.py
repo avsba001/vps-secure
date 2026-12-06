@@ -211,9 +211,10 @@ def apply_conf(zone, cfg, lists, clean, offline=False):
         return run('firewall-offline-cmd', *a) if offline else fw(*a, permanent=True)
     if POLICY in p('--get-policies').split() or set(SETS.values()) & set(p('--get-ipsets').split()):
         raise Error('发现同名 firewalld 对象，拒绝覆盖。')
+    remove_service = '--remove-service-from-zone' if offline else '--remove-service'
     for entry in p(f'--zone={zone}', '--list-services').split():
         if clean or entry == 'ssh':
-            p(f'--zone={zone}', f'--remove-service={entry}')
+            p(f'--zone={zone}', f'{remove_service}={entry}')
     for entry in p(f'--zone={zone}', '--list-ports').split():
         if clean:
             p(f'--zone={zone}', f'--remove-port={entry}')

@@ -4,7 +4,7 @@ set -e
 ### ===== 基本信息 =====
 SCRIPT_NAME="vps-secure.sh"
 REPO_RAW="https://raw.githubusercontent.com/avsba001/vps-secure/main"
-LOCAL_VERSION="1.0.35"
+LOCAL_VERSION="1.0.36"
 
 ### ===== 防止无限自更新 =====
 if [ "${VPS_SECURE_LOCAL_BUNDLE:-0}" != 1 ] && [ "$VPS_SECURE_UPDATED" != "1" ]; then
@@ -328,6 +328,7 @@ fetch_firewall_part() {
 run_firewall() (
   set -e
   command=$1
+  caller=${2:-automatic}
   bundle=$(mktemp -d)
   trap 'rm -rf -- "$bundle"' EXIT
   for part in firewall-backend.sh cloudflare-ssh.sh; do
@@ -340,12 +341,29 @@ run_firewall() (
     return
   fi
   case "$backend" in
-    nft) parts='cloudflare-ssh-nft.sh fwguard-nft.py' ;;
+    nft|firewalld) parts='cloudflare-ssh-firewalld.sh fwguard-firewalld.py fwguard-nft.py' ;;
     iptables) parts='cloudflare-ssh-iptables.sh'; [ "$command" != check ] || parts="$parts ssh-whitelist-check-iptables.sh" ;;
   esac
   for part in $parts; do
     fetch_firewall_part "$part" "$bundle" || return 1
   done
+  if [ "$backend" = nft ] || [ "$backend" = firewalld ]; then
+    if [ "$command" = check ]; then
+      bash "$bundle/cloudflare-ssh-firewalld.sh" diagnose
+      return
+    fi
+    if [ "$caller" != menu ] || [ ! -t 0 ]; then
+      echo '启用或替换 firewalld 须单独运行菜单 6 并确认；未修改规则。' >&2
+      return 1
+    fi
+    local_ssh=${SSH_PORT:-}
+    if [ -z "$local_ssh" ]; then
+      read -rp '实际 SSH 监听端口：' local_ssh || return 1
+      [[ "$local_ssh" =~ ^[0-9]{1,5}$ ]] && (( 10#$local_ssh > 0 && 10#$local_ssh < 65536 )) || return 1
+    fi
+    bash "$bundle/cloudflare-ssh-firewalld.sh" apply --ssh-port "$local_ssh" --execute
+    return
+  fi
   if [ "$command" = apply ]; then
     backup_step 6 || return 1
     printf '%s\n' "$backend" > "$(cat "$BACKUP_ROOT/step6_latest")/firewall-backend" || return 1
@@ -419,7 +437,7 @@ while true; do
       run_script_without_backup "xanmod.sh"
       ;;
     6|7)
-      run_firewall apply || echo "防火墙未完成；请查看上方信息。"
+      run_firewall apply menu || echo "防火墙未完成；请查看上方信息。"
       ;;
     8)
       run_firewall check || echo "检查未完成；请查看上方信息。"

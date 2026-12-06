@@ -20,11 +20,19 @@ case "$1" in
 esac
 SH
       ;;
+    cloudflare-ssh-firewalld.sh) printf 'echo "firewalld $*" >> "$TRACE"\n' > "$3" ;;
     ssh-whitelist-check.sh) echo 'echo "check $BACKEND" >> "$TRACE"' > "$3" ;;
     *) touch "$3" ;;
   esac
 }
-for BACKEND in nft iptables; do
+for BACKEND in nft firewalld; do
+  : > "$TRACE"
+  if run_firewall apply; then exit 1; fi
+  [[ ! -s "$TRACE" ]]
+  run_firewall check
+  grep -Fx "firewalld diagnose" "$TRACE"
+done
+for BACKEND in iptables; do
   : > "$TRACE"
   run_firewall apply
   [[ $(cat "$TRACE") == $'backup\n'"apply $BACKEND" ]]

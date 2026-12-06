@@ -4,7 +4,7 @@ set -e
 ### ===== 基本信息 =====
 SCRIPT_NAME="vps-secure.sh"
 REPO_RAW="https://raw.githubusercontent.com/avsba001/vps-secure/main"
-LOCAL_VERSION="1.0.36"
+LOCAL_VERSION="1.0.37"
 
 ### ===== 防止无限自更新 =====
 if [ "${VPS_SECURE_LOCAL_BUNDLE:-0}" != 1 ] && [ "$VPS_SECURE_UPDATED" != "1" ]; then
@@ -117,12 +117,8 @@ restore_from_backup() {
       systemctl restart fail2ban >/dev/null 2>&1 || true
       ;;
     6)
-      if [ -f "$dir/firewall-backend" ] && [ "$(cat "$dir/firewall-backend")" = nft ]; then
-        if [ -x /usr/local/sbin/fwguard-nft ]; then
-          /usr/local/sbin/fwguard-nft rollback
-          return $?
-        fi
-        echo '[ERROR] 未找到已安装的 nft 防火墙回滚程序。' >&2
+      if [ -f "$dir/firewall-backend" ] && [ "$(cat "$dir/firewall-backend")" != iptables ]; then
+        echo '该备份属于旧版防火墙，请使用备份对应版本的恢复程序。' >&2
         return 1
       fi
       [ -f "$dir/etc/iptables/rules.v4" ] && iptables-restore < "$dir/etc/iptables/rules.v4" || true
@@ -248,12 +244,7 @@ uninstall_fail2ban_config() {
 
 
 uninstall_cloudflare_ssh() {
-  if [ -x /usr/local/sbin/fwguard-nft ] && [ -x /usr/local/sbin/fwguard-firewall ]; then
-    echo '[ERROR] 同时存在两个版本，请核对后单独执行所需版本的 uninstall。' >&2
-    return 1
-  elif [ -x /usr/local/sbin/fwguard-nft ]; then
-    /usr/local/sbin/fwguard-nft uninstall
-  elif [ -x /usr/local/sbin/fwguard-firewall ]; then
+  if [ -x /usr/local/sbin/fwguard-firewall ]; then
     /usr/local/sbin/fwguard-firewall uninstall
   else
     echo "[ERROR] Unified firewall script is not installed; use rollback step 6 to restore the previous snapshot."
@@ -326,52 +317,21 @@ fetch_firewall_part() {
 }
 
 run_firewall() (
-  set -e
-  command=$1
-  caller=${2:-automatic}
-  bundle=$(mktemp -d)
+  bundle=$(mktemp -d) || return 1
   trap 'rm -rf -- "$bundle"' EXIT
-  for part in firewall-backend.sh cloudflare-ssh.sh; do
-    fetch_firewall_part "$part" "$bundle" || return 1
-  done
-  backend=$(bash "$bundle/cloudflare-ssh.sh" --backend) || return 1
-  echo "检测到防火墙后端：$backend"
-  if [ "$command" = backend ]; then
-    printf '%s\n' "$backend"
-    return
-  fi
-  case "$backend" in
-    nft|firewalld) parts='cloudflare-ssh-firewalld.sh fwguard-firewalld.py fwguard-nft.py' ;;
-    iptables) parts='cloudflare-ssh-iptables.sh'; [ "$command" != check ] || parts="$parts ssh-whitelist-check-iptables.sh" ;;
+  case "$1" in
+    apply)
+      fetch_firewall_part cloudflare-ssh.sh "$bundle" || return 1
+      backup_step 6 || return 1
+      printf '%s\n' iptables > "$(cat "$BACKUP_ROOT/step6_latest")/firewall-backend" || return 1
+      bash "$bundle/cloudflare-ssh.sh" apply
+      ;;
+    check)
+      fetch_firewall_part ssh-whitelist-check.sh "$bundle" || return 1
+      bash "$bundle/ssh-whitelist-check.sh"
+      ;;
+    *) return 2 ;;
   esac
-  for part in $parts; do
-    fetch_firewall_part "$part" "$bundle" || return 1
-  done
-  if [ "$backend" = nft ] || [ "$backend" = firewalld ]; then
-    if [ "$command" = check ]; then
-      bash "$bundle/cloudflare-ssh-firewalld.sh" diagnose
-      return
-    fi
-    if [ "$caller" != menu ] || [ ! -t 0 ]; then
-      echo '启用或替换 firewalld 须单独运行菜单 6 并确认；未修改规则。' >&2
-      return 1
-    fi
-    local_ssh=${SSH_PORT:-}
-    if [ -z "$local_ssh" ]; then
-      read -rp '实际 SSH 监听端口：' local_ssh || return 1
-      [[ "$local_ssh" =~ ^[0-9]{1,5}$ ]] && (( 10#$local_ssh > 0 && 10#$local_ssh < 65536 )) || return 1
-    fi
-    bash "$bundle/cloudflare-ssh-firewalld.sh" apply --ssh-port "$local_ssh" --execute
-    return
-  fi
-  if [ "$command" = apply ]; then
-    backup_step 6 || return 1
-    printf '%s\n' "$backend" > "$(cat "$BACKUP_ROOT/step6_latest")/firewall-backend" || return 1
-    bash "$bundle/cloudflare-ssh.sh" apply
-  else
-    fetch_firewall_part ssh-whitelist-check.sh "$bundle" || return 1
-    bash "$bundle/ssh-whitelist-check.sh"
-  fi
 )
 
 run_step() {
@@ -383,9 +343,6 @@ run_step() {
   echo ">>> 准备执行: $script"
   wget -q -O "$WORKDIR/$script" "$REPO_RAW/$script" || return 1
   chmod +x "$WORKDIR/$script" || return 1
-  if [ "$script" = fail2ban.sh ]; then
-    wget -q -O "$WORKDIR/firewall-backend.sh" "$REPO_RAW/firewall-backend.sh" || return 1
-  fi
   "$WORKDIR/$script" || return $?
   echo ">>> $script 执行完成"
 }
@@ -401,7 +358,7 @@ run_script_without_backup() {
   echo ">>> $script 执行完成"
 }
 
-VERSION="1.0.34"
+VERSION="$LOCAL_VERSION"
 
 while true; do
   echo
@@ -437,7 +394,7 @@ while true; do
       run_script_without_backup "xanmod.sh"
       ;;
     6|7)
-      run_firewall apply menu || echo "防火墙未完成；请查看上方信息。"
+      run_firewall apply || echo "防火墙未完成；请查看上方信息。"
       ;;
     8)
       run_firewall check || echo "检查未完成；请查看上方信息。"
@@ -446,8 +403,7 @@ while true; do
       run_step 1 "sshd-secure-setup.sh"
       run_step 2 "cake.sh"
       if [[ $(iptables -V 2>/dev/null) == *legacy* ]] &&
-         [[ $(ip6tables -V 2>/dev/null) == *legacy* ]] &&
-         fw_type=$(run_firewall backend | tail -n 1) && [ "$fw_type" = iptables ]; then
+         [[ $(ip6tables -V 2>/dev/null) == *legacy* ]]; then
         run_step 3 "fail2ban.sh" || echo "Fail2Ban 未完成；继续其他项目。"
       else
         echo "跳过仅兼容 iptables-legacy 的 Fail2Ban 扩展；不会切换后端。"

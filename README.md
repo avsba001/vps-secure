@@ -41,9 +41,9 @@ bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/avsba001/
 - 下载内核包和安装前会展示匹配版本及软件包列表，只有人工确认后才继续。入口下载失败、空文件或 Bash 语法检查失败时直接停止，不回退到旧脚本；临时安装器会在退出时清理。安装内核后需要手动重启系统才能加载新内核，脚本不会自动重启，主脚本不提供自动回滚。
 
 - `cloudflare-ssh.sh` 自带回滚保护。应用后请按脚本提示确认 SSH 和网络正常，再执行确认命令保留规则。
-- The unified script applies and persists Cloudflare firewall and MSS rules together. If MTU is omitted, it probes IPv4 and IPv6 China-route targets separately; `PMTU_MTU`, `PMTU_IPV4_MTU`, and `PMTU_IPV6_MTU` override detection. `PMTU_FALLBACK_MTU` defaults to 1480 and is reported when probing fails. A systemd repair timer reapplies the hooks about 75 seconds after boot and every minute, covering firewall reloads by 1Panel.
+- The unified script applies and persists Cloudflare firewall and MSS rules together. If MTU is omitted, it probes IPv4 and IPv6 China-route targets separately; `PMTU_MTU`, `PMTU_IPV4_MTU`, and `PMTU_IPV6_MTU` override detection. `PMTU_FALLBACK_MTU` defaults to 1480 and is reported when probing fails. The daily list refresh and boot persistence remain available.
 - 中国 IP ICMP 屏蔽已合并到 `cloudflare-ssh.sh`，不再提供独立 `cn-ipset.sh`。
-- 防火墙按现有环境分流。已有 iptables 规则继续用 iptables；干净机器或旧原生 fwguard 部署可通过菜单 6 预览并确认启用 firewalld。见 [firewalld 测试指南](README-firewalld.md)。
+- 防火墙和白名单检查统一使用系统当前的 iptables 命令，支持 `iptables-legacy` 和 `iptables-nft` 兼容模式。保留每日名单刷新和未确认自动回滚。
 - 手动运行请解压完整仓库：`sudo bash cloudflare-ssh.sh --backend` 查看后端，`sudo bash cloudflare-ssh.sh apply` 明确应用。检查用 `sudo bash ssh-whitelist-check.sh [--ip IP]`。工具箱菜单会自动下载对应的配套文件。
 - Fail2Ban 扩展仍依赖 legacy ipset；在 nft 系统上单独运行会停止，菜单“全部执行”会跳过这一项，不会为了兼容而切换任何后端。
 - 如果 SSH 白名单看起来未生效，可运行菜单 8 检查端口、链挂接、同端口提前放行规则和 ipset 归属；当前已建立的 SSH 连接会被已建立连接规则继续放行，请用新连接验证。

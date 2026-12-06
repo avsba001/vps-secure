@@ -187,33 +187,21 @@ cleanup_legacy_fail2ban_configs() {
     fi
 }
 
-iptables_backend() {
-    local version
-    version="$(iptables -V 2>/dev/null || true)"
-    if grep -qi 'nf_tables' <<< "${version}"; then
-        echo "nft"
-    elif [ -n "${version}" ]; then
-        echo "iptables"
-    else
-        echo "unknown"
-    fi
-}
-
 ensure_iptables_firewall_backend() {
-    local backend base
-    base="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-    if [ -r "$base/firewall-backend.sh" ]; then
-        source "$base/firewall-backend.sh"
-        backend="$(fwguard_backend)" || exit 1
-    else
-        backend="$(iptables_backend)"
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nftables.service 2>/dev/null; then
-            backend=nft
-        fi
-    fi
-    if [ "$backend" != iptables ]; then
-        echo '当前不是 iptables-legacy。本仓库的 Fail2Ban 扩展依赖 legacy ipset，已停止；不会切换后端或禁用 nftables。' >&2
+    local version version6 tables
+    version=$(iptables -V 2>/dev/null) || exit 1
+    version6=$(ip6tables -V 2>/dev/null) || exit 1
+    if [[ "$version" != *legacy* || "$version6" != *legacy* ]] ||
+       systemctl is-active --quiet firewalld.service nftables.service 2>/dev/null; then
+        echo 'Fail2Ban 扩展需要当前 IPv4 和 IPv6 都使用 iptables-legacy，已停止。' >&2
         exit 1
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        tables=$(LC_ALL=C nft list tables) || exit 1
+        if grep -Eq '^table inet (fwguard_nft|firewalld)([[:space:]]|$)' <<< "$tables"; then
+            echo '检测到旧原生防火墙表，已停止。' >&2
+            exit 1
+        fi
     fi
 }
 

@@ -134,6 +134,9 @@ read_effective_config () {
   fi
   while IFS=$' \t' read -r name value; do
     name=${name,,}
+    case "$name" in
+      allowtcpforwarding|permitopen|disableforwarding|gatewayports) CURRENT[$name]=$value ;;
+    esac
     if [[ $name == hostkey ]]; then CURRENT_HOST_FILES+=("$value"); fi
     if [[ $name == pubkeyacceptedkeytypes ]]; then name=pubkeyacceptedalgorithms; fi
     for category in "${CATEGORIES[@]}"; do
@@ -754,6 +757,64 @@ sshd_supports_gssapi_option () {
   sshd_dump_has_value "$option" yes "$output"
 }
 
+# PermitOpen only matches literal destinations. Never pass CIDR or raw input to sshd.
+expand_forward_targets () {
+  if [[ $1 == 127.0.0.1 ]]; then printf '127.0.0.1:*\n'; return; fi
+  if ! command -v python3 >/dev/null; then
+    echo '自定义转发目标需要 python3。仅使用 EdgeSSH 可直接回车。' >&2
+    return 1
+  fi
+  python3 -I -S - "$1" <<'PY'
+import ipaddress
+import sys
+
+targets = {}
+for item in sys.argv[1].replace("，", ",").split(","):
+    item = item.strip()
+    try:
+        if "%" in item or ("/" in item and not item.split("/", 1)[1].isdigit()):
+            raise ValueError
+        network = ipaddress.ip_network(item, strict=True)
+    except ValueError:
+        sys.exit("请输入有效的 IP 或 CIDR 网络地址，例如 192.168.1.0/24。")
+    if network.num_addresses > 1024:
+        sys.exit("单个网段过大，请使用 IPv4 /22 或 IPv6 /118 及更小的地址范围。")
+    for address in network:
+        targets[address] = None
+        if len(targets) > 1024:
+            sys.exit("去重后最多允许 1024 个目标地址，请缩小范围。")
+print(" ".join(f"[{ip}]:*" if ip.version == 6 else f"{ip}:*" for ip in targets))
+PY
+}
+
+collect_tcp_forwarding () {
+  local enable_gateway
+  FORWARD_TARGETS=
+  GATEWAY_PORTS=no
+  PERMIT_OPEN=
+  echo 'SSH TCP 转发：1) no 禁用  2) local 仅本地转发（-L/-D，兼容 EdgeSSH）  3) yes 双向转发（-L/-D/-R）'
+  ask_value ALLOW_TCP_FORWARD '请选择模式（数字或名称）' no || return 1
+  case "$ALLOW_TCP_FORWARD" in
+    1|no) ALLOW_TCP_FORWARD=no ;;
+    2|local)
+      ALLOW_TCP_FORWARD=local
+      echo '允许访问的目标 IP 或 CIDR，所有端口。多个目标用逗号分隔，最多 1024 个地址。'
+      echo 'EdgeSSH 需要 127.0.0.1。示例：127.0.0.1,192.168.1.0/24,::1'
+      while :; do
+        ask_value FORWARD_TARGETS '转发目标' 127.0.0.1 || return 1
+        if PERMIT_OPEN=$(expand_forward_targets "$FORWARD_TARGETS") && [[ -n $PERMIT_OPEN ]]; then break; fi
+        echo '请重新输入，或按 Ctrl+C 取消。' >&2
+      done
+      ;;
+    3|yes)
+      ALLOW_TCP_FORWARD=yes
+      ask_yes_no enable_gateway '允许远程转发监听非环回地址' no || return 1
+      if [[ $enable_gateway == yes ]]; then GATEWAY_PORTS=clientspecified; fi
+      ;;
+    *) echo '请输入 no、local、yes 或对应数字，配置未写入。' >&2; return 1 ;;
+  esac
+}
+
 collect_hardening_settings () {
   ask_value SSH_PORT 'SSH 监听端口' 22222 || return 1
   if [[ ! $SSH_PORT =~ ^[0-9]{1,5}$ ]] || ((10#$SSH_PORT < 1 || 10#$SSH_PORT > 65535)); then
@@ -777,13 +838,7 @@ collect_hardening_settings () {
     echo '当前 sshd 不支持 GSSAPI 认证，已跳过。'
   fi
   ask_yes_no X11 '启用 X11 转发' no || return 1
-  ask_yes_no ALLOW_TCP_FORWARD '启用 SSH 转发（-L/-D/-R）' no || return 1
-  GATEWAY_PORTS=no
-  if [[ $ALLOW_TCP_FORWARD == yes ]]; then
-    local enable_gateway
-    ask_yes_no enable_gateway '允许远程转发监听非环回地址' no || return 1
-    if [[ $enable_gateway == yes ]]; then GATEWAY_PORTS=clientspecified; fi
-  fi
+  collect_tcp_forwarding || return 1
   ask_yes_no COMPRESS '启用 SSH 压缩' no || return 1
   ask_value MAX_TRIES '最大认证失败次数' 3 || return 1
   if [[ ! $MAX_TRIES =~ ^[0-9]{1,3}$ ]] || ((10#$MAX_TRIES < 1)); then
@@ -815,6 +870,11 @@ ensure_host_key () {
 
 write_config_candidate () {
   local file=$1 category alive=0 gssapi_auth= gssapi_kex= hybrid=
+  local permit_open_line=
+  if [[ $ALLOW_TCP_FORWARD == local ]]; then
+    [[ -n ${PERMIT_OPEN:-} ]] || return 1
+    permit_open_line="PermitOpen $PERMIT_OPEN"
+  fi
   if [[ $KEEPALIVE == yes ]]; then alive=300; fi
   if sshd_supports_gssapi_option GSSAPIAuthentication; then
     gssapi_auth="GSSAPIAuthentication $GSSAPI"
@@ -844,6 +904,7 @@ ClientAliveCountMax 2
 
 AllowAgentForwarding no
 AllowTcpForwarding $ALLOW_TCP_FORWARD
+$permit_open_line
 GatewayPorts $GATEWAY_PORTS
 X11Forwarding $X11
 PermitTunnel no
@@ -865,6 +926,13 @@ EOF
 verify_candidate () {
   local category path found=0
   read_effective_config "$1" || return 1
+  if [[ ${CURRENT[allowtcpforwarding]:-} != "$ALLOW_TCP_FORWARD" ||
+        ( $ALLOW_TCP_FORWARD != no && ${CURRENT[disableforwarding]:-} != no ) ||
+        ( $ALLOW_TCP_FORWARD == local && ${CURRENT[permitopen]:-} != "$PERMIT_OPEN" ) ||
+        ( $ALLOW_TCP_FORWARD == yes && ${CURRENT[gatewayports]:-} != "$GATEWAY_PORTS" ) ]]; then
+    echo 'TCP 转发实际配置与选择不一致，请检查前置 Include。未写入配置。' >&2
+    return 1
+  fi
   for category in "${CATEGORIES[@]}"; do
     if [[ ${CURRENT[$category]} != "${SELECTED[$category]}" ]]; then
       printf '%s 实际为 %s，与选定的 %s 不符。请先检查前置 Include 或系统加密策略；未写入配置。\n' \
@@ -967,6 +1035,10 @@ run_interactive () {
   report_policy_changes
   collect_hardening_settings || return 1
   printf '拟应用 SSH 加固配置：端口 %s，root 登录策略 %s。\n' "$SSH_PORT" "$PERMIT_ROOT"
+  printf 'TCP 转发：%s，GatewayPorts：%s。\n' "$ALLOW_TCP_FORWARD" "$GATEWAY_PORTS"
+  if [[ $ALLOW_TCP_FORWARD == local ]]; then
+    printf '仅允许以下转发目标的所有端口：%s\n' "$FORWARD_TARGETS"
+  fi
   if ! confirm_yes '是否写入配置并重启 SSH？请保留当前连接'; then
     echo '已取消写入 SSH 配置。若此前确认了软件包升级，不会回退该升级。'
     return 0

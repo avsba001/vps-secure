@@ -182,7 +182,7 @@ report_policy_changes () {
   done
   printf '安全策略：仅 SSH 2；拟移除旧算法 %d 项、其余非白名单项 %d 项。\n' "$legacy" "$excluded"
   if [[ ${CURRENT[PubkeyAcceptedAlgorithms]} != "${SELECTED[PubkeyAcceptedAlgorithms]}" ]]; then
-    echo '公钥登录仅保留 Ed25519 和已选混合签名；请确认现有密钥兼容。'
+    echo '公钥登录算法将变更，请确认现有登录密钥兼容。'
   fi
 }
 
@@ -675,6 +675,51 @@ prepend_algorithms () {
   printf '%s' "$combined"
 }
 
+select_signature_policy () {
+  local category=$1 choice default=1
+  local previous=${BEFORE[$category]} ed=${BASE[$category]}
+  if csv_has "$previous" "$HYBRID_SIG"; then
+    if ! csv_has "$previous" "$ed"; then
+      default=3
+    elif [[ $category != HostKeyAlgorithms || -n $BEFORE_HYBRID_KEY ]]; then
+      default=2
+    fi
+  fi
+  if ! csv_has "${CANDIDATES[$category]:-}" "$HYBRID_SIG"; then
+    if csv_has "$previous" "$HYBRID_SIG"; then
+      echo "${LABEL[$category]}：无法验证已有混合签名支持，停止以防降级。" >&2
+      return 2
+    fi
+    echo "${LABEL[$category]}：未检测到混合签名支持，仅使用 Ed25519。"
+    SELECTED[$category]=$ed
+    return 0
+  fi
+
+  echo "${LABEL[$category]}（$category）"
+  echo '  1) 仅 Ed25519'
+  echo '  2) ML-DSA/Ed25519 + Ed25519（允许回退）'
+  echo '  3) 仅 ML-DSA/Ed25519（禁止回退）'
+  ask_value choice '请选择签名策略' "$default" || return 2
+  case $choice in
+    1) SELECTED[$category]=$ed ;;
+    2) SELECTED[$category]="$HYBRID_SIG,$ed" ;;
+    3)
+      if [[ $category == HostKeyAlgorithms ]]; then
+        echo '客户端必须支持混合主机签名，请核对主机指纹。'
+      else
+        echo '普通 Ed25519 公钥将无法登录。请先部署并测试混合用户公钥。'
+      fi
+      if [[ $default != 3 ]]; then
+        confirm_yes "确认对${LABEL[$category]}启用严格模式？" || return 2
+      fi
+      SELECTED[$category]=$HYBRID_SIG ;;
+    *) echo '签名策略无效，已取消。' >&2; return 2 ;;
+  esac
+  if [[ $default == 3 && $choice != 3 ]]; then
+    confirm_yes "确认对${LABEL[$category]}重新允许普通 Ed25519？" || return 2
+  fi
+}
+
 prepare_algorithms () {
   local category alg proposed accepted status add_new prompt
   local new_items=() selected_items=()
@@ -686,35 +731,34 @@ prepare_algorithms () {
   fi
   for category in "${CATEGORIES[@]}"; do
     status=0
-    add_new=0
-    accepted=
-    proposed=
-    IFS=, read -r -a new_items <<< "${CANDIDATES[$category]:-}"
-    for alg in "${new_items[@]}"; do
-      if csv_has "${BEFORE[$category]}" "$alg" &&
-        [[ $category != HostKeyAlgorithms || -n $BEFORE_HYBRID_KEY ]]; then
-        accepted+="${accepted:+,}$alg"
-      else
-        proposed+="${proposed:+,}$alg"
+    if [[ $category == HostKeyAlgorithms || $category == PubkeyAcceptedAlgorithms ]]; then
+      select_signature_policy "$category" || return 2
+    else
+      add_new=0
+      accepted=
+      proposed=
+      IFS=, read -r -a new_items <<< "${CANDIDATES[$category]:-}"
+      for alg in "${new_items[@]}"; do
+        if csv_has "${BEFORE[$category]}" "$alg"; then
+          accepted+="${accepted:+,}$alg"
+        else
+          proposed+="${proposed:+,}$alg"
+        fi
+      done
+      if [[ -n $proposed ]]; then
+        prompt="${LABEL[$category]}：是否优先启用 $proposed？"
+        if confirm_yes "$prompt"; then
+          accepted=$(prepend_algorithms "$proposed" "$accepted")
+          add_new=1
+        fi
       fi
-    done
-    if [[ -n $proposed ]]; then
-      prompt="${LABEL[$category]}：是否优先启用 $proposed？"
-      case "$category" in
-        HostKeyAlgorithms) prompt='是否新增混合主机密钥（保留原密钥）？' ;;
-        PubkeyAcceptedAlgorithms) prompt='是否允许 ML-DSA/Ed25519 混合公钥登录？' ;;
-      esac
-      if confirm_yes "$prompt"; then
-        accepted=$(prepend_algorithms "$proposed" "$accepted")
-        add_new=1
-      fi
-    fi
-    SELECTED[$category]=$(prepend_algorithms "$accepted" "${BASE[$category]}")
-    if [[ $category == KexAlgorithms ]] && version_at_least 9 9 &&
-        accepts_algorithms KexAlgorithms "$SNTRUP_STANDARD"; then
-      # Keep already enabled alias, or add the alias when the user accepted a new KEX.
-      if csv_has "${BEFORE[$category]}" "$SNTRUP_STANDARD" || ((add_new)); then
-        SELECTED[$category]=${SELECTED[$category]/$SNTRUP_LEGACY/$SNTRUP_STANDARD,$SNTRUP_LEGACY}
+      SELECTED[$category]=$(prepend_algorithms "$accepted" "${BASE[$category]}")
+      if [[ $category == KexAlgorithms ]] && version_at_least 9 9 &&
+          accepts_algorithms KexAlgorithms "$SNTRUP_STANDARD"; then
+        # Keep already enabled alias, or add the alias when the user accepted a new KEX.
+        if csv_has "${BEFORE[$category]}" "$SNTRUP_STANDARD" || ((add_new)); then
+          SELECTED[$category]=${SELECTED[$category]/$SNTRUP_LEGACY/$SNTRUP_STANDARD,$SNTRUP_LEGACY}
+        fi
       fi
     fi
     IFS=, read -r -a selected_items <<< "${SELECTED[$category]}"
@@ -869,7 +913,7 @@ ensure_host_key () {
 }
 
 write_config_candidate () {
-  local file=$1 category alive=0 gssapi_auth= gssapi_kex= hybrid=
+  local file=$1 category alive=0 gssapi_auth= gssapi_kex= hybrid= ed_line=
   local permit_open_line=
   if [[ $ALLOW_TCP_FORWARD == local ]]; then
     [[ -n ${PERMIT_OPEN:-} ]] || return 1
@@ -883,6 +927,7 @@ write_config_candidate () {
     return 1
   fi
   if sshd_supports_gssapi_option GSSAPIKeyExchange; then gssapi_kex='GSSAPIKeyExchange no'; fi
+  if csv_has "${SELECTED[HostKeyAlgorithms]}" ssh-ed25519; then ed_line="HostKey $ED_EFFECTIVE_KEY"; fi
   if [[ -n $CHOSEN_HYBRID_KEY ]]; then hybrid="HostKey $CHOSEN_HYBRID_KEY"; fi
   cat > "$file" <<EOF || return 1
 $INCLUDE_LINE
@@ -910,7 +955,7 @@ X11Forwarding $X11
 PermitTunnel no
 Compression $COMPRESS
 
-HostKey $ED_EFFECTIVE_KEY
+$ed_line
 $hybrid
 $gssapi_auth
 $gssapi_kex
@@ -964,7 +1009,9 @@ apply_hardening () {
   trap cleanup_work_files EXIT
   cp --preserve=all -- "$SSHD_CONFIG" "$TEMP_CONFIG" || return 1
   write_config_candidate "$TEMP_CONFIG" && verify_candidate "$TEMP_CONFIG" || return 1
-  ensure_host_key "$ED_EFFECTIVE_KEY" ed25519 ssh-ed25519 || return 1
+  if csv_has "${SELECTED[HostKeyAlgorithms]}" ssh-ed25519; then
+    ensure_host_key "$ED_EFFECTIVE_KEY" ed25519 ssh-ed25519 || return 1
+  fi
   if [[ -n $CHOSEN_HYBRID_KEY ]]; then
     ensure_host_key "$CHOSEN_HYBRID_KEY" "$HYBRID_KEY_TYPE" "$HYBRID_SIG" || return 1
     public_key=$(LC_ALL=C ssh-keygen -y -P '' -f "$CHOSEN_HYBRID_KEY") || return 1
@@ -1033,6 +1080,8 @@ run_interactive () {
   fi
   prepare_algorithms || return 2
   report_policy_changes
+  echo "主机身份签名：${SELECTED[HostKeyAlgorithms]}"
+  echo "用户公钥签名：${SELECTED[PubkeyAcceptedAlgorithms]}"
   collect_hardening_settings || return 1
   printf '拟应用 SSH 加固配置：端口 %s，root 登录策略 %s。\n' "$SSH_PORT" "$PERMIT_ROOT"
   printf 'TCP 转发：%s，GatewayPorts：%s。\n' "$ALLOW_TCP_FORWARD" "$GATEWAY_PORTS"

@@ -31,6 +31,8 @@ bash <(curl -sL https://gh-proxy.com/https://raw.githubusercontent.com/avsba001/
 ## 使用说明
 
 - 请使用 `root` 用户运行。
+- Debian/Ubuntu 下，主菜单和独立脚本按功能检查依赖。缺包时运行 `apt-get update`，再用 `apt-get install -y --no-remove` 补齐并复查。若需移除现有包或安装失败，当前操作停止。白名单检查也可能安装工具，不切换防火墙后端。
+- 首次通过上面的命令下载脚本前，若系统缺少 curl 或 CA 证书，请先执行 `apt-get update && apt-get install -y curl ca-certificates`。SSH 的 `--check-pq` 不安装依赖，加固操作要求已有 SSH 服务端。
 - 主脚本会先检查远程 `VERSION`，发现新版本时自动更新后再继续执行。
 - 大部分修改会在 `/var/backups/vps-secure` 下保存最近备份，可通过菜单中的“撤销修改”恢复。
 - “卸载脚本配置”用于删除本项目创建的配置和规则，不删除 `fail2ban`、`ufw`、`ipset`、`iptables-persistent` 等依赖软件包。

@@ -1,6 +1,37 @@
 #!/bin/bash
 set -euo pipefail
 
+# 独立下载的脚本也需要此函数。参数为 命令:包名 或 @包名。
+ensure_deps() {
+  local spec cmd pkg pass
+  local -A missing=()
+  for pass in 1 2; do
+    missing=()
+    for spec in "$@"; do
+      if [[ $spec == @* ]]; then
+        pkg=${spec#@}
+        [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null) == 'install ok installed' ]] && continue
+      else
+        cmd=${spec%%:*}
+        pkg=${spec##*:}
+        command -v "$cmd" >/dev/null 2>&1 && continue
+      fi
+      missing[$pkg]=1
+    done
+    (( ${#missing[@]} )) || return 0
+    echo "缺少依赖包：${!missing[*]}" >&2
+    if (( pass == 2 || EUID != 0 )) || ! command -v apt-get >/dev/null; then
+      echo '请检查 root 权限、apt-get 和 PATH。' >&2
+      return 1
+    fi
+    local -x DEBIAN_FRONTEND=noninteractive
+    apt-get update </dev/null >&2 || return 1
+    apt-get install -y --no-remove "${!missing[@]}" </dev/null >&2 || return 1
+    hash -r
+  done
+}
+
+
 if [ "${EUID}" -ne 0 ]; then
     echo "请用 root 运行：sudo bash fail2ban.sh"
     exit 1
@@ -225,9 +256,10 @@ EOF
     esac
 }
 
+ensure_deps iptables ip6tables:iptables systemctl:systemd grep
 ensure_iptables_firewall_backend
-echo "===> 安装/更新依赖"
-apt update && apt install -y rsyslog ufw fail2ban ipset
+ensure_deps rsyslogd:rsyslog ufw fail2ban-client:fail2ban ipset find:findutils awk:mawk sed
+ensure_iptables_firewall_backend
 mkdir -p /etc/ipset
 backup_existing_configs
 cleanup_legacy_fail2ban_configs

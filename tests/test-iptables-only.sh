@@ -24,6 +24,6 @@ if (main apply); then exit 1; fi
 [[ $(main --help) == help ]]
 ! grep -q 'OnUnitActiveSec=60sec' "$repo/cloudflare-ssh.sh"
 ! grep -q 'cloudflare-ssh-firewalld.sh\|cloudflare-ssh-nft.sh' "$repo/vps-secure.sh"
-grep -Fq 'LOCAL_VERSION="1.0.37"' "$repo/vps-secure.sh"
-grep -Fxq '1.0.37' "$repo/VERSION"
+grep -Fq 'LOCAL_VERSION="1.0.38"' "$repo/vps-secure.sh"
+grep -Fxq '1.0.38' "$repo/VERSION"
 echo 'iptables-only guard tests: OK'

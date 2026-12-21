@@ -1,6 +1,37 @@
 #!/usr/bin/env bash
 set -e
 
+# 独立下载的脚本也需要此函数。参数为 命令:包名 或 @包名。
+ensure_deps() {
+  local spec cmd pkg pass
+  local -A missing=()
+  for pass in 1 2; do
+    missing=()
+    for spec in "$@"; do
+      if [[ $spec == @* ]]; then
+        pkg=${spec#@}
+        [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null) == 'install ok installed' ]] && continue
+      else
+        cmd=${spec%%:*}
+        pkg=${spec##*:}
+        command -v "$cmd" >/dev/null 2>&1 && continue
+      fi
+      missing[$pkg]=1
+    done
+    (( ${#missing[@]} )) || return 0
+    echo "缺少依赖包：${!missing[*]}" >&2
+    if (( pass == 2 || EUID != 0 )) || ! command -v apt-get >/dev/null; then
+      echo '请检查 root 权限、apt-get 和 PATH。' >&2
+      return 1
+    fi
+    local -x DEBIAN_FRONTEND=noninteractive
+    apt-get update </dev/null >&2 || return 1
+    apt-get install -y --no-remove "${!missing[@]}" </dev/null >&2 || return 1
+    hash -r
+  done
+}
+
+
 SSHD_CONFIG=/etc/ssh/sshd_config
 DEBIAN_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
 APT_SOURCES_DIR=/etc/apt/sources.list.d
@@ -804,10 +835,7 @@ sshd_supports_gssapi_option () {
 # PermitOpen only matches literal destinations. Never pass CIDR or raw input to sshd.
 expand_forward_targets () {
   if [[ $1 == 127.0.0.1 ]]; then printf '127.0.0.1:*\n'; return; fi
-  if ! command -v python3 >/dev/null; then
-    echo '自定义转发目标需要 python3。仅使用 EdgeSSH 可直接回车。' >&2
-    return 1
-  fi
+  ensure_deps python3 || return 1
   python3 -I -S - "$1" <<'PY'
 import ipaddress
 import sys
@@ -1107,6 +1135,9 @@ main () {
     esac
   done
   if (( ! check_only && EUID != 0 )); then echo '必须使用 root 运行。' >&2; return 1; fi
+  if (( ! check_only )); then
+    ensure_deps ssh-keygen:openssh-client curl @ca-certificates ss:iproute2 awk:mawk grep sed || return 2
+  fi
   trap cleanup_work_files EXIT
   find_sshd || return 2
   report_capabilities || ssh_status=$?

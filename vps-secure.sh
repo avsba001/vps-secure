@@ -1,10 +1,50 @@
 #!/bin/bash
 set -e
 
+# 独立下载的脚本也需要此函数。参数为 命令:包名 或 @包名。
+ensure_deps() {
+  local spec cmd pkg pass
+  local -A missing=()
+  for pass in 1 2; do
+    missing=()
+    for spec in "$@"; do
+      if [[ $spec == @* ]]; then
+        pkg=${spec#@}
+        [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null) == 'install ok installed' ]] && continue
+      else
+        cmd=${spec%%:*}
+        pkg=${spec##*:}
+        command -v "$cmd" >/dev/null 2>&1 && continue
+      fi
+      missing[$pkg]=1
+    done
+    (( ${#missing[@]} )) || return 0
+    echo "缺少依赖包：${!missing[*]}" >&2
+    if (( pass == 2 || EUID != 0 )) || ! command -v apt-get >/dev/null; then
+      echo '请检查 root 权限、apt-get 和 PATH。' >&2
+      return 1
+    fi
+    local -x DEBIAN_FRONTEND=noninteractive
+    apt-get update </dev/null >&2 || return 1
+    apt-get install -y --no-remove "${!missing[@]}" </dev/null >&2 || return 1
+    hash -r
+  done
+}
+
+
 ### ===== 基本信息 =====
 SCRIPT_NAME="vps-secure.sh"
 REPO_RAW="https://raw.githubusercontent.com/avsba001/vps-secure/main"
-LOCAL_VERSION="1.0.37"
+LOCAL_VERSION="1.0.38"
+
+if [ "$EUID" -ne 0 ]; then
+  echo "[ERROR] 请使用 root 运行"
+  exit 1
+fi
+
+if [[ ${VPS_SECURE_LOCAL_BUNDLE:-0} != 1 ]]; then
+  ensure_deps wget @ca-certificates
+fi
 
 ### ===== 防止无限自更新 =====
 if [ "${VPS_SECURE_LOCAL_BUNDLE:-0}" != 1 ] && [ "$VPS_SECURE_UPDATED" != "1" ]; then
@@ -30,11 +70,6 @@ fi
 WORKDIR="/tmp/ssh-secure"
 BACKUP_ROOT="/var/backups/vps-secure"
 mkdir -p "$WORKDIR" "$BACKUP_ROOT"
-
-if [ "$EUID" -ne 0 ]; then
-  echo "[ERROR] 请使用 root 运行"
-  exit 1
-fi
 
 backup_paths_for_step() {
   case "$1" in
@@ -307,6 +342,7 @@ run_firewall() (
 run_step() {
   local step="$1"
   local script="$2"
+  ensure_deps wget @ca-certificates || return 1
 
   backup_step "$step" || return 1
   echo
@@ -318,6 +354,7 @@ run_step() {
 }
 
 run_script_without_backup() {
+  ensure_deps wget @ca-certificates || return 1
   local script="$1"
 
   echo
@@ -372,6 +409,7 @@ while true; do
     9)
       run_step 1 "sshd-secure-setup.sh"
       run_step 2 "cake.sh"
+      ensure_deps iptables ip6tables:iptables
       if [[ $(iptables -V 2>/dev/null) == *legacy* ]] &&
          [[ $(ip6tables -V 2>/dev/null) == *legacy* ]]; then
         run_step 3 "fail2ban.sh" || echo "Fail2Ban 未完成；继续其他项目。"

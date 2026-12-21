@@ -164,48 +164,61 @@ handle_refresh_error() {
 
 apt_install_missing() {
   local missing=()
-  local packages=(iptables ipset ipset-persistent iptables-persistent netfilter-persistent curl jq iputils-ping systemd)
-  local pkg
+  local packages=()
+  local -A providers=([ipset]=ipset [ping]=iputils-ping [curl]=curl [jq]=jq [systemctl]=systemd [xargs]=findutils [awk]=mawk [grep]=grep [sed]=sed)
+  local -A wanted=()
+  local pkg cmd
 
-  for cmd in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore ipset ping curl jq systemctl; do
-    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  for cmd in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore ipset ping curl jq systemctl xargs awk grep sed; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      missing+=("$cmd")
+      wanted[${providers[$cmd]:-iptables}]=1
+    fi
   done
 
+  for pkg in ipset-persistent iptables-persistent netfilter-persistent ca-certificates; do
+    if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null) != 'install ok installed' ]]; then
+      missing+=("$pkg")
+      wanted[$pkg]=1
+    fi
+  done
+
+  [[ "${#missing[@]}" -eq 0 ]] && return 0
+
+  if (( ${1:-0} == 1 )); then
+    echo "安装后仍缺少依赖：${missing[*]}" >&2
+    return 1
+  fi
   if ! command -v apt-get >/dev/null 2>&1; then
     echo "错误：缺少命令：${missing[*]}" >&2
     echo "错误：未找到 apt-get；此脚本默认支持 Debian 12。" >&2
     exit 1
   fi
 
-  for pkg in ipset-persistent iptables-persistent netfilter-persistent; do
-    if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
-      missing+=("$pkg")
-    fi
-  done
-
-  [[ "${#missing[@]}" -eq 0 ]] && return 0
-
+  packages=("${!wanted[@]}")
   echo "检测到缺失的依赖或软件包：${missing[*]}"
   echo "正在安装 Debian 12 软件包：${packages[*]}"
 
   if [[ "$DRY_RUN" == "1" ]]; then
     run env DEBIAN_FRONTEND=noninteractive apt-get update
-    run env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "${packages[@]}"
     return 0
   fi
 
   export DEBIAN_FRONTEND=noninteractive
-  if command -v debconf-set-selections >/dev/null 2>&1; then
+  if [[ -n ${wanted[iptables-persistent]:-} ]] && command -v debconf-set-selections >/dev/null 2>&1; then
     printf 'iptables-persistent iptables-persistent/autosave_v4 boolean false\n' | debconf-set-selections
     printf 'iptables-persistent iptables-persistent/autosave_v6 boolean false\n' | debconf-set-selections
   fi
-  apt-get update
-  apt-get install -y "${packages[@]}"
+  apt-get update </dev/null || return 1
+  apt-get install -y --no-remove "${packages[@]}" </dev/null || return 1
+  hash -r
+  apt_install_missing 1
 }
 
 validate_deps() {
   local cmd
-  for cmd in iptables iptables-save iptables-restore ipset ping curl jq systemctl; do
+  for cmd in iptables iptables-save iptables-restore ipset ping curl jq systemctl xargs awk grep sed; do
     command -v "$cmd" >/dev/null 2>&1 || {
       echo "错误：安装后仍缺少依赖命令：$cmd" >&2
       exit 1
@@ -1240,7 +1253,7 @@ refresh_ipsets() {
   need_root
   trap 'handle_refresh_error "$?" "$LINENO" "$BASH_COMMAND" "${FUNCNAME[0]:-main}"' ERR
   set_stage "检查并安装依赖"
-  apt_install_missing
+  apt_install_missing || return 1
   validate_deps
   set_stage "读取已保存配置"
   load_config_if_present
@@ -1509,7 +1522,7 @@ apply_rules() {
   validate_script_source
   need_root
   set_stage "检查并安装依赖"
-  apt_install_missing
+  apt_install_missing || return 1
   validate_deps
   set_stage "读取 SSH 端口"
   prompt_ssh_port

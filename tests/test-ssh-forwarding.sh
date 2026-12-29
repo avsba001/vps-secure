@@ -28,7 +28,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 INCLUDE_LINE=
 SSH_PORT=22222 PERMIT_ROOT=prohibit-password USER_PASS=no MAX_TRIES=3 KEEPALIVE=yes
-GSSAPI=no X11=no COMPRESS=no ED_EFFECTIVE_KEY="$work/host" CHOSEN_HYBRID_KEY=
+GSSAPI=no X11=no COMPRESS=no ED_EFFECTIVE_KEY="$work/host"
 for category in "${CATEGORIES[@]}"; do SELECTED[$category]=${BASE[$category]}; done
 for choice in no $'3\nno' $'local\n' $'local\n127.0.0.1,192.0.2.0/24,::1' $'local\n10.0.0.0/22'; do
   collect_tcp_forwarding <<< "$choice" >/dev/null

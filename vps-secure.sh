@@ -35,7 +35,7 @@ ensure_deps() {
 ### ===== 基本信息 =====
 SCRIPT_NAME="vps-secure.sh"
 REPO_RAW="https://raw.githubusercontent.com/avsba001/vps-secure/main"
-LOCAL_VERSION="1.0.38"
+LOCAL_VERSION="1.0.39"
 
 if [ "$EUID" -ne 0 ]; then
   echo "[ERROR] 请使用 root 运行"

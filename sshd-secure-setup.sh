@@ -57,19 +57,23 @@ declare -A BASE=(
 # Ciphers and MACs have no approved additions relative to 9.2 as of 10.6p2.
 ALGORITHM_CATALOG=(
   'KexAlgorithms 9 9 mlkem768x25519-sha256'
+  'HostKeyAlgorithms 10 7 ssh-mldsa87-p384'
+  'PubkeyAcceptedAlgorithms 10 7 ssh-mldsa87-p384'
   'HostKeyAlgorithms 10 6 ssh-mldsa44-ed25519'
   'PubkeyAcceptedAlgorithms 10 6 ssh-mldsa44-ed25519'
 )
 SNTRUP_LEGACY=sntrup761x25519-sha512@openssh.com
 SNTRUP_STANDARD=sntrup761x25519-sha512
 HYBRID_SIG=ssh-mldsa44-ed25519
-HYBRID_KEY_TYPE=mldsa44-ed25519
+P384_SIG=ssh-mldsa87-p384
+P384_HOST_KEY=/etc/ssh/ssh_host_mldsa87_p384_key
+HYBRIDS=("$P384_SIG" "$HYBRID_SIG")
+declare -A ACTIVE_KEYS=() BEFORE_KEYS=() CHOSEN_KEYS=()
 BASELINE_OK=0
 VERBOSE=0
 SSHD_QUERY_FLAG=
 declare -A CURRENT BEFORE CANDIDATES SELECTED
 CURRENT_HOST_FILES=()
-ACTIVE_HYBRID_KEY=
 
 find_sshd () {
   SSHD=$(type -P sshd) && return 0
@@ -227,7 +231,7 @@ host_key_type () {
 report_capabilities () {
   local category row major minor alg status key
   CANDIDATES=()
-  ACTIVE_HYBRID_KEY=
+  ACTIVE_KEYS=()
   BASELINE_OK=0
   read_sshd_version && query_mode && read_effective_config "$SSHD_CONFIG" || return 2
   if ((VERBOSE)); then
@@ -267,18 +271,15 @@ report_capabilities () {
   if ((VERBOSE)) && version_at_least 9 9 && accepts_algorithms KexAlgorithms "$SNTRUP_STANDARD"; then
     printf 'SNTRUP 标准名称 %s 可用，属于同一算法的兼容名称。\n' "$SNTRUP_STANDARD"
   fi
-  if csv_has "${CURRENT[HostKeyAlgorithms]}" "$HYBRID_SIG"; then
+  for alg in "${HYBRIDS[@]}"; do
+    csv_has "${CURRENT[HostKeyAlgorithms]}" "$alg" || continue
     for key in "${CURRENT_HOST_FILES[@]}"; do
-      if host_key_type "$key" "$HYBRID_SIG"; then ACTIVE_HYBRID_KEY=$key; break; fi
+      if host_key_type "$key" "$alg"; then ACTIVE_KEYS[$alg]=$key; break; fi
     done
     if ((VERBOSE)); then
-      if [[ -z $ACTIVE_HYBRID_KEY ]]; then
-        echo '配置允许混合主机签名，但未确认有可用的混合主机密钥。'
-      else
-        printf '磁盘配置引用了可用的混合主机密钥：%s\n' "$ACTIVE_HYBRID_KEY"
-      fi
+      echo "$alg 主机密钥：${ACTIVE_KEYS[$alg]:-未确认有可用密钥}"
     fi
-  fi
+  done
   report_pq_summary
 }
 
@@ -297,12 +298,13 @@ report_pq_summary () {
     state='不支持'
   fi
   printf '后量子密钥交换：%s\n' "$state"
-  if [[ -n $ACTIVE_HYBRID_KEY ]] || csv_has "${CURRENT[PubkeyAcceptedAlgorithms]}" "$HYBRID_SIG"; then
-    local host='未启用' user='未启用'
-    if [[ -n $ACTIVE_HYBRID_KEY ]]; then host='已配置'; fi
-    if csv_has "${CURRENT[PubkeyAcceptedAlgorithms]}" "$HYBRID_SIG"; then user='已允许'; fi
-    printf '混合签名：主机 %s，登录 %s\n' "$host" "$user"
-  fi
+  local alg host user
+  for alg in "${HYBRIDS[@]}"; do
+    host=未启用 user=未启用
+    if [[ -n ${ACTIVE_KEYS[$alg]:-} ]]; then host=已配置; fi
+    if csv_has "${CURRENT[PubkeyAcceptedAlgorithms]}" "$alg"; then user=已允许; fi
+    if [[ $host == 已配置 || $user == 已允许 ]]; then echo "$alg：主机 $host，登录 $user"; fi
+  done
 }
 
 has_configured_pq_kex () {
@@ -688,7 +690,8 @@ remember_config () {
   local category
   BEFORE=()
   for category in "${CATEGORIES[@]}"; do BEFORE[$category]=${CURRENT[$category]}; done
-  BEFORE_HYBRID_KEY=$ACTIVE_HYBRID_KEY
+  BEFORE_KEYS=()
+  for category in "${HYBRIDS[@]}"; do BEFORE_KEYS[$category]=${ACTIVE_KEYS[$category]:-}; done
   ED_EFFECTIVE_KEY=$ED_HOST_KEY
   local key
   for key in "${CURRENT_HOST_FILES[@]}"; do
@@ -707,55 +710,62 @@ prepend_algorithms () {
 }
 
 select_signature_policy () {
-  local category=$1 choice default=1
+  local category=$1 choice default=1 alg enabled= i
   local previous=${BEFORE[$category]} ed=${BASE[$category]}
-  if csv_has "$previous" "$HYBRID_SIG"; then
-    if ! csv_has "$previous" "$ed"; then
-      default=3
-    elif [[ $category != HostKeyAlgorithms || -n $BEFORE_HYBRID_KEY ]]; then
-      default=2
+  local -A visible=()
+  local policies=('' "$ed" "$HYBRID_SIG,$ed" "$HYBRID_SIG" "$P384_SIG,$ed" "$P384_SIG"
+                  "$P384_SIG,$HYBRID_SIG" "$P384_SIG,$HYBRID_SIG,$ed")
+  local labels=('' '仅 Ed25519' 'ML-DSA/Ed25519 + Ed25519（允许回退）'
+    '仅 ML-DSA/Ed25519（禁止回退）' 'ML-DSA-87/P-384 + Ed25519（允许回退）'
+    '仅 ML-DSA-87/P-384（禁止回退）' '两种混合签名（允许 44 和 87，禁止普通 Ed25519）'
+    '两种混合签名 + Ed25519（允许回退）')
+  for alg in "${HYBRIDS[@]}"; do
+    if csv_has "$previous" "$alg"; then
+      if ! csv_has "${CANDIDATES[$category]:-}" "$alg"; then
+        echo "${LABEL[$category]}：无法验证 $alg 支持，停止以防降级。" >&2
+        return 2
+      fi
+      # Ignore unused default host algorithms only when Ed25519 is already allowed.
+      if [[ $category == HostKeyAlgorithms && -z ${BEFORE_KEYS[$alg]:-} ]] && csv_has "$previous" "$ed"; then
+        continue
+      fi
+      enabled="${enabled:+$enabled,}$alg"
     fi
-  fi
-  if ! csv_has "${CANDIDATES[$category]:-}" "$HYBRID_SIG"; then
-    if csv_has "$previous" "$HYBRID_SIG"; then
-      echo "${LABEL[$category]}：无法验证已有混合签名支持，停止以防降级。" >&2
-      return 2
-    fi
-    echo "${LABEL[$category]}：未检测到混合签名支持，仅使用 Ed25519。"
-    SELECTED[$category]=$ed
-    return 0
-  fi
-
+  done
+  if csv_has "$previous" "$ed"; then enabled="${enabled:+$enabled,}$ed"; fi
+  if [[ -z ${CANDIDATES[$category]:-} ]]; then SELECTED[$category]=$ed; return 0; fi
   echo "${LABEL[$category]}（$category）"
-  echo '  1) 仅 Ed25519'
-  echo '  2) ML-DSA/Ed25519 + Ed25519（允许回退）'
-  echo '  3) 仅 ML-DSA/Ed25519（禁止回退）'
+  for i in 1 2 3 4 5 6 7; do
+    for alg in "${HYBRIDS[@]}"; do
+      if csv_has "${policies[i]}" "$alg" && ! csv_has "${CANDIDATES[$category]}" "$alg"; then
+        continue 2
+      fi
+    done
+    visible[$i]=1
+    if [[ ${policies[i]} == "$enabled" ]]; then default=$i; fi
+    echo "  $i) ${labels[i]}"
+  done
   ask_value choice '请选择签名策略' "$default" || return 2
-  case $choice in
-    1) SELECTED[$category]=$ed ;;
-    2) SELECTED[$category]="$HYBRID_SIG,$ed" ;;
-    3)
-      if [[ $category == HostKeyAlgorithms ]]; then
-        echo '客户端必须支持混合主机签名，请核对主机指纹。'
-      else
-        echo '普通 Ed25519 公钥将无法登录。请先部署并测试混合用户公钥。'
-      fi
-      if [[ $default != 3 ]]; then
-        confirm_yes "确认对${LABEL[$category]}启用严格模式？" || return 2
-      fi
-      SELECTED[$category]=$HYBRID_SIG ;;
-    *) echo '签名策略无效，已取消。' >&2; return 2 ;;
-  esac
-  if [[ $default == 3 && $choice != 3 ]]; then
-    confirm_yes "确认对${LABEL[$category]}重新允许普通 Ed25519？" || return 2
+  if [[ ! $choice =~ ^[1-7]$ || -z ${visible[$choice]:-} ]]; then
+    echo '签名策略无效或不受支持，已取消。' >&2
+    return 2
   fi
+  if [[ $choice != "$default" && ( $default == [356] || $choice == [356] ) ]]; then
+    if [[ $category == HostKeyAlgorithms ]]; then
+      echo '请确认客户端支持所选主机签名，并核对指纹。'
+    else
+      echo '请先部署并测试所选用户公钥，其他类型的公钥将无法登录。'
+    fi
+    confirm_yes "确认将${LABEL[$category]}从「${labels[default]}」改为「${labels[choice]}」？" || return 2
+  fi
+  SELECTED[$category]=${policies[choice]}
 }
 
 prepare_algorithms () {
   local category alg proposed accepted status add_new prompt
   local new_items=() selected_items=()
   SELECTED=()
-  CHOSEN_HYBRID_KEY=
+  CHOSEN_KEYS=()
   if ! version_at_least 9 2 || (( ! BASELINE_OK )); then
     echo '当前无法使用 OpenSSH 9.2 的项目基线，不写入加固配置。' >&2
     return 2
@@ -806,9 +816,13 @@ prepare_algorithms () {
     fi
     if ((VERBOSE)); then printf '%s：拟使用 %s\n' "${LABEL[$category]}" "${SELECTED[$category]}"; fi
   done
-  if csv_has "${SELECTED[HostKeyAlgorithms]}" "$HYBRID_SIG"; then
-    CHOSEN_HYBRID_KEY=${BEFORE_HYBRID_KEY:-${ACTIVE_HYBRID_KEY:-$HYBRID_HOST_KEY}}
-  fi
+  local fallback
+  for alg in "${HYBRIDS[@]}"; do
+    csv_has "${SELECTED[HostKeyAlgorithms]}" "$alg" || continue
+    fallback=$HYBRID_HOST_KEY
+    if [[ $alg == "$P384_SIG" ]]; then fallback=$P384_HOST_KEY; fi
+    CHOSEN_KEYS[$alg]=${BEFORE_KEYS[$alg]:-${ACTIVE_KEYS[$alg]:-$fallback}}
+  done
 }
 
 ask_value () {
@@ -956,7 +970,11 @@ write_config_candidate () {
   fi
   if sshd_supports_gssapi_option GSSAPIKeyExchange; then gssapi_kex='GSSAPIKeyExchange no'; fi
   if csv_has "${SELECTED[HostKeyAlgorithms]}" ssh-ed25519; then ed_line="HostKey $ED_EFFECTIVE_KEY"; fi
-  if [[ -n $CHOSEN_HYBRID_KEY ]]; then hybrid="HostKey $CHOSEN_HYBRID_KEY"; fi
+  local alg
+  for alg in "${HYBRIDS[@]}"; do
+    [[ -n ${CHOSEN_KEYS[$alg]:-} ]] || continue
+    hybrid+="HostKey ${CHOSEN_KEYS[$alg]}"$'\n'
+  done
   cat > "$file" <<EOF || return 1
 $INCLUDE_LINE
 
@@ -1013,12 +1031,14 @@ verify_candidate () {
       return 1
     fi
   done
-  if [[ -n $CHOSEN_HYBRID_KEY ]]; then
+  local alg
+  for alg in "${!CHOSEN_KEYS[@]}"; do
+    found=0
     for path in "${CURRENT_HOST_FILES[@]}"; do
-      if [[ $path == "$CHOSEN_HYBRID_KEY" ]]; then found=1; break; fi
+      if [[ $path == "${CHOSEN_KEYS[$alg]}" ]]; then found=1; break; fi
     done
     if ((!found)); then echo '候选配置未加载选定的混合主机密钥，未写入。' >&2; return 1; fi
-  fi
+  done
 }
 
 restart_sshd () { systemctl restart ssh || systemctl restart sshd; }
@@ -1040,12 +1060,13 @@ apply_hardening () {
   if csv_has "${SELECTED[HostKeyAlgorithms]}" ssh-ed25519; then
     ensure_host_key "$ED_EFFECTIVE_KEY" ed25519 ssh-ed25519 || return 1
   fi
-  if [[ -n $CHOSEN_HYBRID_KEY ]]; then
-    ensure_host_key "$CHOSEN_HYBRID_KEY" "$HYBRID_KEY_TYPE" "$HYBRID_SIG" || return 1
-    public_key=$(LC_ALL=C ssh-keygen -y -P '' -f "$CHOSEN_HYBRID_KEY") || return 1
+  local alg
+  for alg in "${!CHOSEN_KEYS[@]}"; do
+    ensure_host_key "${CHOSEN_KEYS[$alg]}" "${alg#ssh-}" "$alg" || return 1
+    public_key=$(LC_ALL=C ssh-keygen -y -P '' -f "${CHOSEN_KEYS[$alg]}") || return 1
     fingerprint=$(LC_ALL=C ssh-keygen -lf - <<< "$public_key") || return 1
-    printf '混合主机密钥指纹（供新连接核对）：%s\n' "$fingerprint"
-  fi
+    printf '%s 主机密钥指纹：%s\n' "$alg" "$fingerprint"
+  done
   validate_sshd_config "$TEMP_CONFIG" || return 1
   backup=$(mktemp "${SSHD_CONFIG}.bak.$(date +%F_%H%M%S).XXXXXX") || return 1
   cp --preserve=all -- "$SSHD_CONFIG" "$backup" || return 1
